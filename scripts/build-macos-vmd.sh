@@ -5,6 +5,10 @@
 # Usage:
 #   scripts/build-macos-vmd.sh --out <dir> [--kernel <path-to-arm64-Image>] [--version <version>]
 #
+# --version stamps <version> into sealant-vmd (SEALANT_VMD_VERSION, which it reports on /v1/health
+# and --version) and writes it to the bundle's VERSION file. Without it, sealant-vmd reports the
+# workspace's 0.0.0.
+#
 # Signing & notarization (optional — falls back to ad-hoc signing with the exact entitlements when
 # Apple Developer signing env vars are unset, e.g. on PR CI or local development):
 #   APPLE_DEVELOPER_IDENTITY     Code signing identity (e.g. "Developer ID Application: ...")
@@ -69,8 +73,8 @@ trap cleanup EXIT
 
 mkdir -p "$OUT_DIR" "$WORK/stage"
 
-echo "==> Building sealant-vmd (aarch64-apple-darwin, release)"
-cargo build --locked --release --target aarch64-apple-darwin -p sealant-vmd \
+echo "==> Building sealant-vmd ${VERSION:-0.0.0} (aarch64-apple-darwin, release)"
+SEALANT_VMD_VERSION=$VERSION cargo build --locked --release --target aarch64-apple-darwin -p sealant-vmd \
   --manifest-path "$ROOT/Cargo.toml"
 cp "$ROOT/target/aarch64-apple-darwin/release/sealant-vmd" "$WORK/stage/sealant-vmd"
 
@@ -149,7 +153,12 @@ if ! grep -q "com.apple.security.virtualization" <<<"$ENTS_OUT"; then
   exit 1
 fi
 
-"$WORK/stage/sealant-vmd" --version
+REPORTED=$("$WORK/stage/sealant-vmd" --version)
+echo "$REPORTED"
+if [[ -n $VERSION && $REPORTED != "sealant-vmd $VERSION" ]]; then
+  echo "::error::sealant-vmd reports '$REPORTED', not 'sealant-vmd $VERSION'." >&2
+  exit 1
+fi
 
 if [[ -n $KERNEL_PATH ]]; then
   if [[ ! -f $KERNEL_PATH ]]; then

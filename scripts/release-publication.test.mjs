@@ -2540,6 +2540,10 @@ const SKIPPED_TOGETHER = new Map([
   ["next.yml pack", "skipped exactly when plan decided not to publish"],
   ["next.yml publish", "skipped exactly when plan decided not to publish"],
   [
+    "next.yml github-release",
+    "skipped when plan decided not to publish or publish failed: no release without npm's",
+  ],
+  [
     "version.yml approve-checks",
     "version skips only on a fork; nothing it did not push to approve",
   ],

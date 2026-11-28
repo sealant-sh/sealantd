@@ -111,6 +111,13 @@ commit's published is refused.
 - `@sealant/runtime-protocol-next` and `@sealant/runtime-client-next` `0.20.0-next.N` on npm's
   `next` dist-tag; the client depends on the protocol through an exact alias,
   `"@sealant/runtime-protocol": "npm:@sealant/runtime-protocol-next@<version>"`.
+- `sealant-vmd-darwin-arm64.tar.gz` and its `.sha256`, the macOS `sealant-vmd` bundle for Apple
+  Silicon, attached to a GitHub prerelease tagged `v0.20.0-next.N` at the commit, once npm has the
+  version. Mend's `mend server setup` downloads it from
+  `releases/download/v<version>/sealant-vmd-darwin-arm64.tar.gz` and checks the SHA-256 it pins.
+  The bundled `sealant-vmd` reports the version on `/v1/health` and `--version`. The job never
+  patches a published release, refuses a tag at another commit, and downloads both assets back to
+  check them (`scripts/next-release.test.mjs`).
 
 The image tag is written once, from the index this run built. `image-tag` takes that index's digest
 from `imagetools create --dry-run`, which prints the exact bytes the create pushes, before it writes

@@ -10,7 +10,7 @@ use clap::Parser;
 use sealant_vmd::{selftest, server};
 
 #[derive(Debug, Parser)]
-#[command(name = "sealant-vmd", version)]
+#[command(name = "sealant-vmd", version = sealant_vmd::VERSION)]
 struct Args {
     /// Run host self-tests, print a JSON report to stdout, and exit.
     #[arg(long)]

@@ -7,7 +7,9 @@
 #   and ghcr.io/sealant-sh/egress-proxy-next:<version> (docker/egress-proxy.Dockerfile);
 # - @sealant/runtime-protocol-next and @sealant/runtime-client-next <version> on npm's `next`
 #   dist-tag, after all three images exist, so every SDK prerelease has its daemon, its host-vm
-#   runner and its egress proxy.
+#   runner and its egress proxy;
+# - the macOS sealant-vmd bundle for Apple Silicon (scripts/build-macos-vmd.sh) and its checksum,
+#   attached to a GitHub prerelease tagged v<version> at the commit, after npm publishes.
 #
 # Prereleases live under separate names, package and image alike. The `next` trusted publisher is
 # registered only on the two -next packages, so even a fully compromised run cannot publish
@@ -731,4 +733,124 @@ jobs:
             echo "- \`ghcr.io/$OWNER/vm-runner-next:$VERSION@$VM_RUNNER_DIGEST\`"
             echo "- \`ghcr.io/$OWNER/egress-proxy-next:$VERSION@$EGRESS_PROXY_DIGEST\`"
             echo "- \`@sealant/runtime-protocol-next@$VERSION\`, \`@sealant/runtime-client-next@$VERSION\` on npm \`next\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Attaches the macOS bundle and its checksum to a GitHub prerelease, tagged v<version> at this
+  # commit: `mend server setup` downloads releases/download/v<version>/sealant-vmd-darwin-arm64.tar.gz
+  # and checks it against the SHA-256 it pins. It runs once npm has this version, so a release only
+  # ever names a build that published. It holds `contents: write` to create the tag and the release,
+  # and checks out and runs nothing from the repository. A tag the job's token creates starts no
+  # workflow, so release.yml (`v*.*.*`) never runs for it; its stable-tag refuses a -next tag anyway.
+  # A published release is never patched: one with both assets is a retry, one missing either is
+  # broken and needs a new version. A draft for the tag is what a runner killed mid-upload leaves:
+  # deleted, never reused. Every read comes before any write, and a failed read fails the job.
+  github-release:
+    name: Attach the macOS sealant-vmd bundle to a GitHub prerelease
+    needs: [plan, macos-vmd, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-vmd-darwin-arm64
+          path: bundle
+      # scripts/next-release.test.mjs runs this step as written, against a stand-in gh and curl.
+      - name: Publish the bundle as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag=v$VERSION
+          bundle=$GITHUB_WORKSPACE/bundle
+          archive=sealant-vmd-darwin-arm64.tar.gz
+          assets=("$archive" "$archive.sha256")
+          # The artifact holds exactly the bundle and its checksum, as regular files, and they agree.
+          extra=$(cd "$bundle" && find . -mindepth 1 | sed 's|^\./||' | grep -vxF -f <(printf '%s\n' "${assets[@]}") || true)
+          if [[ -n $extra ]]; then
+            echo "::error::The artifact holds more than the bundle and its checksum: $(tr '\n' ' ' <<<"$extra")"
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -f $bundle/$asset || -L $bundle/$asset ]]; then
+              echo "::error::$asset is missing from the artifact, or is not a regular file."
+              exit 1
+            fi
+          done
+          sum=$(sha256sum <"$bundle/$archive" | cut -d' ' -f1)
+          if [[ $(<"$bundle/$archive.sha256") != "$sum  $archive" ]]; then
+            echo "::error::$archive.sha256 does not hold the archive's SHA-256 ($sum)."
+            exit 1
+          fi
+
+          # The tag, if it exists, already names this commit.
+          refs=$(gh api "repos/$REPOSITORY/git/matching-refs/tags/$tag")
+          tagged=$(jq -r --arg ref "refs/tags/$tag" \
+            '[.[] | select(.ref == $ref)] | if length == 0 then "" else .[0].object | "\(.type) \(.sha)" end' <<<"$refs")
+          if [[ -n $tagged && $tagged != "commit $SHA" ]]; then
+            echo "::error::$tag already names $tagged, not commit $SHA. Nothing was released."
+            exit 1
+          fi
+
+          listed=$(gh api --paginate "repos/$REPOSITORY/releases?per_page=100")
+          releases=$(jq -cs --arg tag "$tag" \
+            '[.[][] | select(.tag_name == $tag) | {id, draft, assets: [.assets[].name]}]' <<<"$listed")
+          published=$(jq -c '[.[] | select(.draft == false)]' <<<"$releases")
+          drafts=$(jq -r '.[] | select(.draft == true) | .id' <<<"$releases")
+          case $(jq length <<<"$published") in
+            0)
+              for id in $drafts; do
+                echo "Deleting draft release $id for $tag, left by an earlier attempt."
+                gh api --method DELETE "repos/$REPOSITORY/releases/$id"
+              done
+              notes="A \`next\` build of sealantd from \`$SHA\`, not a stable release. The macOS"
+              notes+=" sealant-vmd bundle for Apple Silicon, SHA-256 \`$sum\`."
+              gh release create "$tag" "${assets[@]/#/$bundle/}" \
+                --repo "$REPOSITORY" \
+                --target "$SHA" \
+                --title "sealantd $VERSION" \
+                --notes "$notes" \
+                --prerelease \
+                --latest=false
+              ;;
+            1)
+              missing=()
+              for asset in "${assets[@]}"; do
+                if ! jq -e --arg name "$asset" '.[0].assets | index($name) != null' <<<"$published" >/dev/null; then
+                  missing+=("$asset")
+                fi
+              done
+              if ((${#missing[@]} > 0)); then
+                echo "::error::$tag is published without ${missing[*]}; cut a new version."
+                exit 1
+              fi
+              echo "$tag is published with both assets: a retry changes nothing."
+              ;;
+            *)
+              echo "::error::More than one published release is tagged $tag."
+              exit 1
+              ;;
+          esac
+
+          # Anyone can download exactly these bytes, where Mend looks for them.
+          downloads=$(mktemp -d)
+          for asset in "${assets[@]}"; do
+            url=$SERVER_URL/$REPOSITORY/releases/download/$tag/$asset
+            curl -q --fail --location --retry 6 --retry-all-errors --retry-delay 5 \
+              --connect-timeout 10 --max-time 300 "$url" --output "$downloads/$asset"
+            if ! cmp -s "$bundle/$asset" "$downloads/$asset"; then
+              echo "::error::$url is not the bundle this run built."
+              exit 1
+            fi
+          done
+          {
+            echo "## macOS sealant-vmd $VERSION on GitHub"
+            echo
+            echo "- $SERVER_URL/$REPOSITORY/releases/download/$tag/$archive"
+            echo "- SHA-256 \`$sum\`"
           } >> "$GITHUB_STEP_SUMMARY"

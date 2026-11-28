@@ -225,7 +225,7 @@ async fn handle_connection(
             let (memory_bytes, available_memory_bytes, memory_pressure) = sys::host_memory();
             let resp = HealthResponse {
                 protocol_version: PROTOCOL_VERSION,
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: crate::VERSION.to_owned(),
                 instance_nonce: state.instance_nonce.clone(),
                 kernel_sha256: state.kernel_sha256.clone(),
                 arch: std::env::consts::ARCH.to_owned(),
@@ -700,6 +700,10 @@ send_frame(1, 0, exited)
         .await;
         assert!(r.starts_with("HTTP/1.1 200 "), "{r}");
         assert!(r.contains(state.instance_nonce()), "{r}");
+        assert!(
+            r.contains(&format!("\"version\":\"{}\"", crate::VERSION)),
+            "{r}"
+        );
 
         // 5. POST /v1/vms Upgrade -> 101 + direct FD 3 communication surviving server shutdown!
         let mut s = TcpStream::connect(addr).await.unwrap();
