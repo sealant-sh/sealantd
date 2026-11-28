@@ -19,8 +19,8 @@ use sealant_protocol::{
 };
 use sealant_vmm_proto::{
     Frame, FrameKind, LaunchVmRequest, MAX_ETH_FRAME_BYTES, MAX_VSOCK_DATA_BYTES,
-    MemoryPressureLevel, PROTOCOL_VERSION, RunnerControl, UPGRADE_PROTOCOL, VmMode, WorkerControl,
-    read_frame, write_frame,
+    MemoryPressureLevel, PROTOCOL_VERSION, ProtoError, RunnerControl, UPGRADE_PROTOCOL, VmMode,
+    WorkerControl, read_frame, write_frame,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,6 +42,10 @@ const MIN_BALLOON_TARGET_BYTES: u64 = 512 * 1024 * 1024;
 const VSOCK_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_HEAD: usize = 8 * 1024;
 const MAX_BOOT_FRAME_BYTES: usize = 64 * 1024;
+/// Where `sealant-vz-worker`'s stderr ends up: it inherits `sealant-vmd`'s, which Mend's launchd
+/// job writes to this file. The runner can't know the install id, so it names the pattern.
+const WORKER_LOG_HINT: &str =
+    "~/Library/Logs/Mend/sealant-vmd-<install-id>.log (sealant-vmd's stderr on the Mac)";
 
 #[derive(Debug, Clone)]
 pub struct MacVmdConfig {
@@ -250,7 +254,12 @@ pub async fn run_vm(
     let reader_task = tokio::spawn(async move {
         let mut exited_tx = Some(exited_tx);
         let mut boot_accepted = false;
-        while let Ok(Some(frame)) = read_frame(&mut tcp_read).await {
+        let read_err = loop {
+            let frame = match read_frame(&mut tcp_read).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            };
             match frame.kind {
                 FrameKind::Control => {
                     let Ok(msg) = serde_json::from_slice::<WorkerControl>(&frame.payload) else {
@@ -290,26 +299,13 @@ pub async fn run_vm(
                                 .send_control(&RunnerControl::SetBalloonTarget { bytes: target })
                                 .await;
                         }
-                        WorkerControl::Console { data } => {
-                            for line in data.lines() {
-                                if !line.trim().is_empty() {
-                                    tracing::debug!(guest_console = line);
-                                }
-                            }
-                        }
+                        WorkerControl::Console { data } => log_guest_console(&data),
                         WorkerControl::VmExited { clean, error } => {
-                            if let Some(err) = &error {
-                                tracing::warn!(clean, error = %err, "sealant-vz-worker reported VM exit");
-                            }
+                            let code = reported_exit(clean, error.as_deref());
                             if let Some(tx) = exited_tx.take() {
-                                let code = if clean {
-                                    VmmExit::Code(0)
-                                } else {
-                                    VmmExit::Code(1)
-                                };
                                 let _ = tx.send(code);
                             }
-                            break;
+                            break None;
                         }
                         WorkerControl::Pong => {}
                     }
@@ -429,9 +425,10 @@ pub async fn run_vm(
                     }
                 }
             }
-        }
+        };
         // Transport EOF without an explicit clean VmExited is an unclean VMM exit (never 76!).
         if let Some(tx) = exited_tx.take() {
+            log_link_closed_before_exit(&reader_cfg.vm_name, read_err.as_ref());
             let _ = tx.send(VmmExit::Code(1));
         }
     });
@@ -462,6 +459,50 @@ pub async fn run_vm(
     let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
 
     Ok(vmm_exit)
+}
+
+/// Logs the guest's console (kernel and PID 1 `sealantd` on `hvc0`) at `info`, the runner's
+/// default level, as Cloud Hypervisor's serial reaches the runner's stderr on Linux.
+fn log_guest_console(data: &str) {
+    for line in data.lines() {
+        if !line.trim().is_empty() {
+            tracing::info!(guest_console = line);
+        }
+    }
+}
+
+/// The VMM exit a worker's `vmExited` report means, logging an unclean one with its reason.
+fn reported_exit(clean: bool, error: Option<&str>) -> VmmExit {
+    if clean {
+        if let Some(error) = error {
+            tracing::warn!(
+                error,
+                "sealant-vz-worker reported a clean VM exit with an error"
+            );
+        }
+        return VmmExit::Code(0);
+    }
+    tracing::error!(
+        error = error.unwrap_or("no reason given"),
+        "sealant-vz-worker reported the VM exited uncleanly"
+    );
+    VmmExit::Code(1)
+}
+
+/// The worker link closed before any `vmExited` report: the worker died or exited before it could
+/// say why, so the reason is only in its own log.
+fn log_link_closed_before_exit(vm_name: &str, read_err: Option<&ProtoError>) {
+    match read_err {
+        Some(e) => tracing::error!(
+            vm = vm_name,
+            error = %e,
+            "lost the sealant-vz-worker link before it reported how the VM exited; see {WORKER_LOG_HINT}"
+        ),
+        None => tracing::error!(
+            vm = vm_name,
+            "sealant-vz-worker closed the link before it reported how the VM exited; see {WORKER_LOG_HINT}"
+        ),
+    }
 }
 
 async fn graceful_stop(
@@ -596,6 +637,7 @@ async fn spawn_guest_to_unix(
                 pump_unix_and_mux(stream_id, unix, ev_rx, out_tx, state).await;
             }
             Err(e) => {
+                tracing::warn!(target = %target.display(), "host socket unreachable: {e}");
                 state.lock().await.streams.remove(&stream_id);
                 let _ = out_tx
                     .send(Frame::vsock_open_err(stream_id, e.to_string()))
@@ -795,23 +837,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn end_to_end_mac_vmd_boot_vsock_clock_sync_and_exit_76() {
-        let tmp = tempfile::tempdir().unwrap();
-        let vm_root = tmp.path().join("vm");
-        let run_dir = tmp.path().join("run");
-        std::fs::create_dir_all(vm_root.join("images")).unwrap();
-        std::fs::create_dir_all(vm_root.join("data/ws-e2e")).unwrap();
-        std::fs::create_dir_all(&run_dir).unwrap();
-        std::fs::write(vm_root.join("images/sha256-abc.img"), b"base").unwrap();
-        std::fs::write(vm_root.join("data/ws-e2e/data.img"), b"data").unwrap();
-        let kernel = tmp.path().join("Image");
-        std::fs::write(&kernel, b"fake-kernel").unwrap();
-
-        let worker = tmp.path().join("fake-vz-worker.py");
-        std::fs::write(
-            &worker,
-            r#"#!/usr/bin/env python3
+    /// The Python helpers every fake `sealant-vz-worker` starts with: it reads its launch spec
+    /// from stdin and speaks `sealant-vmm-v1` on the spec's transport FD.
+    const FAKE_WORKER_PREAMBLE: &str = r#"#!/usr/bin/env python3
 import json, os, struct, sys
 
 spec = json.loads(sys.stdin.read())
@@ -819,6 +847,9 @@ fd = spec["transportFd"]
 
 def send(kind, sid, payload=b""):
     os.write(fd, struct.pack(">BII", kind, sid, len(payload)) + payload)
+
+def control(msg):
+    send(1, 0, json.dumps(msg).encode())
 
 def read_exact(n):
     buf = bytearray()
@@ -832,38 +863,57 @@ def read_exact(n):
 def recv():
     k, sid, ln = struct.unpack(">BII", read_exact(9))
     return k, sid, read_exact(ln)
+"#;
 
-# 1. Announce VmStarted
-send(1, 0, json.dumps({"type": "vmStarted", "bootTimeUtcMs": 999, "negotiatedMtu": spec["mtu"]}).encode())
-# 2. Open single-use vsock:1026 (even stream_id=2)
-send(3, 2, struct.pack(">I", 1026))
-k, sid, _ = recv()
-assert (k, sid) == (4, 2), (k, sid)
-# Receive boot config frame on stream 2
-k, sid, boot_data = recv()
-assert k == 6 and sid == 2 and b'"version":1' in boot_data
+    /// Log lines written while the guard [`capture_logs`] returns is held.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
 
-# 3. Emit HostWake and verify runner opens vsock:1024 and sends a length-prefixed protobuf frame!
-send(1, 0, json.dumps({"type": "hostWake", "utcEpochNs": 1795800000000000000}).encode())
-k, clock_sid, port_bytes = recv()
-assert k == 3 and (clock_sid % 2 == 1) and struct.unpack(">I", port_bytes)[0] == 1024
-send(4, clock_sid)
-k, sid, sync_frame = recv()
-assert k == 6 and sid == clock_sid and len(sync_frame) > 4
-send(7, clock_sid)  # Fin
+    impl io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
-# 4. Send synced exit 76 on vsock:1026 and receive exitAck
-send(6, 2, b'{"version":1,"type":"exit","exitCode":76,"synced":true}\n')
-while True:
-    k, sid, payload = recv()
-    if k == 6 and sid == 2 and b'"exitAck"' in payload:
-        break
-send(7, 2)
-# 5. Report clean VmExited
-send(1, 0, json.dumps({"type": "vmExited", "clean": True}).encode())
-"#,
-        )
-        .unwrap();
+    impl Logs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// Records this thread's logs at the runner's default level, `info`. The tests run on a
+    /// current-thread runtime, so the runner's spawned tasks log here too.
+    fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Runs one VM through a real `sealant-vmd` whose worker is `FAKE_WORKER_PREAMBLE` followed
+    /// by `worker_body`, and returns how the runner says the VMM exited.
+    async fn run_fake_worker(worker_body: &str, exits: ExitRecorder) -> VmmExit {
+        let tmp = tempfile::tempdir().unwrap();
+        let vm_root = tmp.path().join("vm");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(vm_root.join("images")).unwrap();
+        std::fs::create_dir_all(vm_root.join("data/ws-e2e")).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(vm_root.join("images/sha256-abc.img"), b"base").unwrap();
+        std::fs::write(vm_root.join("data/ws-e2e/data.img"), b"data").unwrap();
+        let kernel = tmp.path().join("Image");
+        std::fs::write(&kernel, b"fake-kernel").unwrap();
+
+        let worker = tmp.path().join("fake-vz-worker.py");
+        std::fs::write(&worker, format!("{FAKE_WORKER_PREAMBLE}\n{worker_body}")).unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let (listener, state) = sealant_vmd::server::bind(sealant_vmd::server::Config {
@@ -879,7 +929,6 @@ send(1, 0, json.dumps({"type": "vmExited", "clean": True}).encode())
         let (stop_tx, stop_rx) = watch::channel(false);
         let srv = tokio::spawn(sealant_vmd::server::serve(listener, state, stop_rx));
 
-        let exits = ExitRecorder::default();
         let vmm_exit = run_vm(
             &MacVmdConfig {
                 host: "127.0.0.1".to_owned(),
@@ -898,18 +947,141 @@ send(1, 0, json.dumps({"type": "vmExited", "clean": True}).encode())
             },
             None,
             "{\"version\":1,\"mode\":\"normal\"}\n".to_owned(),
-            exits.clone(),
+            exits,
         )
         .await
         .unwrap();
 
         let _ = stop_tx.send(true);
         srv.await.unwrap().unwrap();
+        vmm_exit
+    }
+
+    #[tokio::test]
+    async fn end_to_end_mac_vmd_boot_vsock_clock_sync_and_exit_76() {
+        let exits = ExitRecorder::default();
+        let vmm_exit = run_fake_worker(
+            r#"
+# 1. Announce VmStarted
+control({"type": "vmStarted", "bootTimeUtcMs": 999, "negotiatedMtu": spec["mtu"]})
+# 2. Open single-use vsock:1026 (even stream_id=2)
+send(3, 2, struct.pack(">I", 1026))
+k, sid, _ = recv()
+assert (k, sid) == (4, 2), (k, sid)
+# Receive boot config frame on stream 2
+k, sid, boot_data = recv()
+assert k == 6 and sid == 2 and b'"version":1' in boot_data
+
+# 3. Emit HostWake and verify runner opens vsock:1024 and sends a length-prefixed protobuf frame!
+control({"type": "hostWake", "utcEpochNs": 1795800000000000000})
+k, clock_sid, port_bytes = recv()
+assert k == 3 and (clock_sid % 2 == 1) and struct.unpack(">I", port_bytes)[0] == 1024
+send(4, clock_sid)
+k, sid, sync_frame = recv()
+assert k == 6 and sid == clock_sid and len(sync_frame) > 4
+send(7, clock_sid)  # Fin
+
+# 4. Send synced exit 76 on vsock:1026 and receive exitAck
+send(6, 2, b'{"version":1,"type":"exit","exitCode":76,"synced":true}\n')
+while True:
+    k, sid, payload = recv()
+    if k == 6 and sid == 2 and b'"exitAck"' in payload:
+        break
+send(7, 2)
+# 5. Report clean VmExited
+control({"type": "vmExited", "clean": True})
+"#,
+            exits.clone(),
+        )
+        .await;
 
         assert_eq!(vmm_exit, VmmExit::Code(0));
         assert_eq!(
             exit::runner_exit_code(vmm_exit, exits.latest().as_ref()),
             76
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_exits_before_reporting_names_its_log() {
+        let (logs, _guard) = capture_logs();
+        // The worker's disk checks fail before it has sent a frame (exits 3 and 4).
+        let vmm_exit = run_fake_worker("sys.exit(4)\n", ExitRecorder::default()).await;
+
+        assert_eq!(vmm_exit, VmmExit::Code(1));
+        let logs = logs.text();
+        assert!(
+            logs.contains("ERROR")
+                && logs.contains("closed the link before it reported how the VM exited")
+                && logs.contains("~/Library/Logs/Mend/sealant-vmd-<install-id>.log"),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unclean_vm_exit_report_logs_its_reason() {
+        let (logs, _guard) = capture_logs();
+        let vmm_exit = run_fake_worker(
+            r#"control({"type": "vmExited", "clean": False, "error": "data disk is already locked by another worker"})
+"#,
+            ExitRecorder::default(),
+        )
+        .await;
+
+        assert_eq!(vmm_exit, VmmExit::Code(1));
+        let logs = logs.text();
+        assert!(
+            logs.contains("reported the VM exited uncleanly")
+                && logs.contains("data disk is already locked by another worker"),
+            "{logs}"
+        );
+        assert!(!logs.contains("closed the link"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn guest_console_lines_log_at_info() {
+        let (logs, _guard) = capture_logs();
+        let vmm_exit = run_fake_worker(
+            r#"control({"type": "console", "data": "[    0.000000] Linux version 6.12\n\nsealantd: data disk did not mount\n"})
+control({"type": "vmExited", "clean": True})
+"#,
+            ExitRecorder::default(),
+        )
+        .await;
+
+        assert_eq!(vmm_exit, VmmExit::Code(0));
+        let logs = logs.text();
+        let console: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("guest_console"))
+            .collect();
+        assert_eq!(console.len(), 2, "{logs}");
+        assert!(console.iter().all(|l| l.contains("INFO")), "{logs}");
+        assert!(console[0].contains("Linux version 6.12"), "{logs}");
+        assert!(console[1].contains("data disk did not mount"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_host_socket_is_logged() {
+        let (logs, _guard) = capture_logs();
+        // Nothing listens on capture.sock, so the runner refuses the guest's vsock:1025 open.
+        let vmm_exit = run_fake_worker(
+            r#"send(3, 2, struct.pack(">I", 1025))
+k, sid, _ = recv()
+assert (k, sid) == (5, 2), (k, sid)
+control({"type": "vmExited", "clean": True})
+"#,
+            ExitRecorder::default(),
+        )
+        .await;
+
+        assert_eq!(vmm_exit, VmmExit::Code(0));
+        let logs = logs.text();
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && l.contains("host socket unreachable")
+                && l.contains("capture.sock")),
+            "{logs}"
         );
     }
 }
