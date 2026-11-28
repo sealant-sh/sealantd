@@ -162,7 +162,8 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p sealant-vmm-proto -p sealant-vmd
-      - run: bash scripts/build-macos-vmd.sh --out "$RUNNER_TEMP/macos-vmd"
+      # A version, so the build checks sealant-vmd reports the one it was stamped with.
+      - run: bash scripts/build-macos-vmd.sh --out "$RUNNER_TEMP/macos-vmd" --version 0.0.0-ci
 
   node:
     needs: changes
@@ -187,11 +188,12 @@ jobs:
       # the steps release.yml and next.yml publish with, run against stand-ins.
       - run: >-
           node --test scripts/next-version.test.mjs scripts/check-tarball.test.mjs
-          scripts/republish.test.mjs scripts/next-tag.test.mjs scripts/ci-docs-only.test.mjs
-          scripts/workflow-runners.test.mjs scripts/release-manifest.test.mjs
-          scripts/release-publication.test.mjs scripts/release-overrides.test.mjs
-          scripts/release-npm.test.mjs scripts/ci-concurrency.test.mjs
-          scripts/ci-test-support-gate.test.mjs tooling/verify/verify.test.mjs
+          scripts/republish.test.mjs scripts/next-tag.test.mjs scripts/next-release.test.mjs
+          scripts/ci-docs-only.test.mjs scripts/workflow-runners.test.mjs
+          scripts/release-manifest.test.mjs scripts/release-publication.test.mjs
+          scripts/release-overrides.test.mjs scripts/release-npm.test.mjs
+          scripts/ci-concurrency.test.mjs scripts/ci-test-support-gate.test.mjs
+          tooling/verify/verify.test.mjs
       - run: pnpm -r build
       - run: rustup toolchain install
       - run: cargo build --locked -p sealantd # the TypeScript e2e spawns the daemon binary
