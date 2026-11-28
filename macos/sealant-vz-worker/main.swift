@@ -82,33 +82,35 @@ func resolveRealpath(_ path: String) -> String? {
     return String(cString: resolved)
 }
 
-func verifyAndOpenDisk(path: String, underRoot canonRoot: String, writable: Bool) -> Int32? {
+/// Why the worker stopped before its VM ran, sent to the runner as `vmExited`'s `error`.
+struct WorkerError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+func verifyAndOpenDisk(path: String, underRoot canonRoot: String, writable: Bool) throws -> Int32 {
     let parent = (path as NSString).deletingLastPathComponent
     guard let canonParent = resolveRealpath(parent) else {
-        fputs("[vz-worker] cannot resolve parent of \(path)\n", stderr)
-        return nil
+        throw WorkerError("cannot resolve parent of \(path)")
     }
     if canonParent != canonRoot && !canonParent.hasPrefix(canonRoot + "/") {
-        fputs("[vz-worker] disk path \(path) escapes vmRoot \(canonRoot)\n", stderr)
-        return nil
+        throw WorkerError("disk path \(path) escapes vmRoot \(canonRoot)")
     }
     let flags: Int32 = O_NOFOLLOW | O_CLOEXEC | (writable ? O_RDWR : O_RDONLY)
     let fd = Darwin.open(path, flags)
     if fd < 0 {
-        fputs("[vz-worker] open(\(path)) failed: errno=\(errno)\n", stderr)
-        return nil
+        throw WorkerError("open(\(path)) failed: errno=\(errno)")
     }
     var st = stat()
     if fstat(fd, &st) != 0 {
-        fputs("[vz-worker] fstat(\(path)) failed: errno=\(errno)\n", stderr)
+        let err = errno
         Darwin.close(fd)
-        return nil
+        throw WorkerError("fstat(\(path)) failed: errno=\(err)")
     }
     let isReg = (st.st_mode & S_IFMT) == S_IFREG
     if !isReg || st.st_nlink != 1 || st.st_uid != geteuid() {
-        fputs("[vz-worker] disk \(path) failed safety check (reg=\(isReg), nlink=\(st.st_nlink), uid=\(st.st_uid))\n", stderr)
         Darwin.close(fd)
-        return nil
+        throw WorkerError("disk \(path) failed safety check (reg=\(isReg), nlink=\(st.st_nlink), uid=\(st.st_uid))")
     }
     return fd
 }
@@ -117,32 +119,28 @@ func verifyAndOpenDisk(path: String, underRoot canonRoot: String, writable: Bool
 /// `data.img` itself: Apple's `VZDiskImageStorageDeviceAttachment(readOnly: false)` acquires its
 /// own internal lock on `data.img` inside the Virtualization XPC helper and fails VM start if
 /// another FD already holds `flock(LOCK_EX)` on `data.img`.
-func acquireSidecarLock(forDiskPath diskPath: String, underRoot canonRoot: String) -> Int32? {
+func acquireSidecarLock(forDiskPath diskPath: String, underRoot canonRoot: String) throws -> Int32 {
     let parent = (diskPath as NSString).deletingLastPathComponent
     guard let canonParent = resolveRealpath(parent) else {
-        fputs("[vz-worker] cannot resolve parent of \(diskPath)\n", stderr)
-        return nil
+        throw WorkerError("cannot resolve parent of \(diskPath)")
     }
     if canonParent != canonRoot && !canonParent.hasPrefix(canonRoot + "/") {
-        fputs("[vz-worker] lock path for \(diskPath) escapes vmRoot \(canonRoot)\n", stderr)
-        return nil
+        throw WorkerError("lock path for \(diskPath) escapes vmRoot \(canonRoot)")
     }
     let lockPath = diskPath + ".lock"
     let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
     if fd < 0 {
-        fputs("[vz-worker] open(\(lockPath)) failed: errno=\(errno)\n", stderr)
-        return nil
+        throw WorkerError("open(\(lockPath)) failed: errno=\(errno)")
     }
     var st = stat()
     if fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_nlink != 1 || st.st_uid != geteuid() {
-        fputs("[vz-worker] sidecar lock \(lockPath) failed safety check\n", stderr)
         Darwin.close(fd)
-        return nil
+        throw WorkerError("sidecar lock \(lockPath) failed safety check")
     }
     if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-        fputs("[vz-worker] data disk \(diskPath) is already locked by another worker (errno=\(errno))\n", stderr)
+        let err = errno
         Darwin.close(fd)
-        return nil
+        throw WorkerError("data disk \(diskPath) is already locked by another worker (errno=\(err))")
     }
     return fd
 }
@@ -220,6 +218,24 @@ final class FrameWriter {
         closed = true
         lock.unlock()
         Darwin.shutdown(fd, SHUT_RDWR)
+    }
+}
+
+/// Exits before the VM runs, first telling the runner why in a `vmExited` report, so it logs the
+/// reason instead of a bare EOF. The reason also goes to stderr, which is sealant-vmd's log.
+func failEarly(_ writer: FrameWriter, code: Int32, _ message: String) -> Never {
+    fputs("[vz-worker] \(message)\n", stderr)
+    _ = writer.sendControl(["type": "vmExited", "clean": false, "error": message])
+    writer.shutdown()
+    exit(code)
+}
+
+/// Runs `body`, or exits through `failEarly` with `code` and the error it throws.
+func orFailEarly<T>(_ writer: FrameWriter, code: Int32, _ context: String, _ body: () throws -> T) -> T {
+    do {
+        return try body()
+    } catch {
+        failEarly(writer, code: code, "\(context): \(error)")
     }
 }
 
@@ -569,32 +585,34 @@ guard spec.protocolVersion == 1 else {
     fputs("[vz-worker] unsupported protocolVersion \(spec.protocolVersion)\n", stderr)
     exit(2)
 }
+
+// From here every exit reports `vmExited` first, so the runner can log why the VM never ran.
+configureTcpKeepalive(spec.transportFd)
+let writer = FrameWriter(fd: spec.transportFd)
+
 guard let canonRoot = resolveRealpath(spec.vmRoot) else {
-    fputs("[vz-worker] cannot resolve vmRoot \(spec.vmRoot)\n", stderr)
-    exit(2)
+    failEarly(writer, code: 2, "cannot resolve vmRoot \(spec.vmRoot)")
 }
 
 // Validate both disks (symlink-safe + regular + nlink == 1 + owned by UID) and hold an exclusive
 // sidecar flock beside data.img for the worker's entire lifetime (so VZ can hold its own lock on
 // data.img itself).
-guard let baseCheckFd = verifyAndOpenDisk(path: spec.baseImagePath, underRoot: canonRoot, writable: false) else {
-    exit(3)
+let baseCheckFd = orFailEarly(writer, code: 3, "base image") {
+    try verifyAndOpenDisk(path: spec.baseImagePath, underRoot: canonRoot, writable: false)
 }
 Darwin.close(baseCheckFd)
 
-guard let dataCheckFd = verifyAndOpenDisk(path: spec.dataImagePath, underRoot: canonRoot, writable: true) else {
-    exit(4)
+let dataCheckFd = orFailEarly(writer, code: 4, "data image") {
+    try verifyAndOpenDisk(path: spec.dataImagePath, underRoot: canonRoot, writable: true)
 }
 Darwin.close(dataCheckFd)
 
-guard let sidecarLockFd = acquireSidecarLock(forDiskPath: spec.dataImagePath, underRoot: canonRoot) else {
-    exit(4)
-}
 // Intentionally kept open (and locked!) for the lifetime of sealant-vz-worker.
+let sidecarLockFd = orFailEarly(writer, code: 4, "data image lock") {
+    try acquireSidecarLock(forDiskPath: spec.dataImagePath, underRoot: canonRoot)
+}
 _ = sidecarLockFd
 
-configureTcpKeepalive(spec.transportFd)
-let writer = FrameWriter(fd: spec.transportFd)
 let controller = WorkerController(spec: spec, writer: writer)
 
 let config = VZVirtualMachineConfiguration()
@@ -634,16 +652,14 @@ do {
         VZVirtioBlockDeviceConfiguration(attachment: vdb),
     ]
 } catch {
-    fputs("[vz-worker] disk attachment failed: \(error)\n", stderr)
-    exit(5)
+    failEarly(writer, code: 5, "disk attachment failed: \(error)")
 }
 
 var negotiatedMtu = spec.mtu
 if spec.mode == "normal" {
     var sp: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &sp) == 0 else {
-        fputs("[vz-worker] socketpair failed: errno=\(errno)\n", stderr)
-        exit(6)
+        failEarly(writer, code: 6, "socketpair failed: errno=\(errno)")
     }
     setSockBuf(sp[0], SO_SNDBUF, 2 * 1024 * 1024)
     setSockBuf(sp[0], SO_RCVBUF, 4 * 1024 * 1024)
@@ -711,8 +727,7 @@ serialPipe.fileHandleForReading.readabilityHandler = { fh in
 do {
     try config.validate()
 } catch {
-    fputs("[vz-worker] config.validate() failed: \(error)\n", stderr)
-    exit(7)
+    failEarly(writer, code: 7, "config.validate() failed: \(error)")
 }
 
 let vm = VZVirtualMachine(configuration: config, queue: controller.vmQueue)
