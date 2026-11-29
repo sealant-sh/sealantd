@@ -123,6 +123,9 @@ async fn in_process_exec_streams_events_and_reports_exit() {
                     _ => {}
                 },
                 ServerMessage::Response(_) | ServerMessage::Stream(_) => {}
+                ServerMessage::EventsLagged(lagged) => {
+                    panic!("the test connection fell behind: {lagged:?}")
+                }
             }
         }
     };
@@ -210,6 +213,9 @@ async fn binary_stdio_roundtrips_binary_unsafe_output_and_shuts_down() {
                     _ => {}
                 },
                 ServerMessage::Response(_) | ServerMessage::Stream(_) => {}
+                ServerMessage::EventsLagged(lagged) => {
+                    panic!("the test connection fell behind: {lagged:?}")
+                }
             }
         }
     };

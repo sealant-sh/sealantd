@@ -159,9 +159,6 @@ class ForwardConnection implements ChannelTransport {
       case "data":
         channel.pushData(frame.payload.value);
         break;
-      case "windowUpdate":
-        channel.pushWindowUpdate(frame.payload.value);
-        break;
       case "end":
         channel.pushEnd(frame.payload.value);
         break;
@@ -203,10 +200,6 @@ class ForwardConnection implements ChannelTransport {
   inboundQueued(delta: number): void {
     this.#queued += delta;
     this.#applyMark();
-  }
-
-  sendWindowUpdate(channelId: string, credits: bigint): void {
-    this.#stream.write(streamFrame(channelId, { case: "windowUpdate", value: { credits } }));
   }
 
   sendEnd(channelId: string, end?: StreamEnd): void {

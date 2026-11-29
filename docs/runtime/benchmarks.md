@@ -43,5 +43,5 @@ From `examples/demo.sh` and the e2e suite on a developer machine (debug builds; 
 ## Telemetry durability
 
 With `--spool-dir`, events are CRC32-checked, segment-rotated append records with crash recovery and
-replay-on-restart (optimistic broadcast-ack). The spool is bounded by `spoolLimitBytes` and evicts
+replay after a restart to the client that asks (`events.replaySpooled`; optimistic broadcast-ack). The spool is bounded by `spoolLimitBytes` and evicts
 oldest-first under disk pressure. Covered by `sealant-eventlog` + `sealant-telemetry` tests.

@@ -31,8 +31,9 @@ async fn the_offline_report_is_the_booted_one() {
         printed,
         format!(
             "{{\"schemaVersion\":{},\"daemonVersion\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\
-             \"supports\":[\"dotfiles.user\",\"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\
-             \"restore.owner_map\",\"sftp.user\"]}}\n",
+             \"supports\":[\"dotfiles.user\",\"events.lagged.v1\",\"events.spool-replay.v1\",\
+             \"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
+             \"sftp.user\"]}}\n",
             sealant_protocol::SCHEMA_VERSION,
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
@@ -77,6 +78,8 @@ async fn the_offline_report_is_the_booted_one() {
     let supports: Vec<String> = serde_json::from_value(offline["supports"].clone()).unwrap();
     assert_eq!(supports, booted.supports);
     for name in [
+        "events.lagged.v1",
+        "events.spool-replay.v1",
         "exec.user",
         "dotfiles.user",
         "forward.owner",

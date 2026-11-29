@@ -164,6 +164,9 @@ async fn a_traced_request_is_exported_in_the_callers_trace_and_no_canary_with_it
                     exited |= matches!(event.payload, EventPayload::ProcessExited(_));
                 }
                 ServerMessage::Stream(_) => {}
+                ServerMessage::EventsLagged(lagged) => {
+                    panic!("the test connection fell behind: {lagged:?}")
+                }
             }
         }
     })

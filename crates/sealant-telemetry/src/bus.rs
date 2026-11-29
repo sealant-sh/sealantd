@@ -7,20 +7,27 @@
 //! - **Direct** (default, used by unit tests): `publish` broadcasts immediately.
 //! - **Durable**: `publish` hands the event to a bounded queue; a delivery task spools each event
 //!   (write-ahead durability), broadcasts it, and periodically flushes + acks the spool. On startup
-//!   the task replays un-acked spooled events. Under queue pressure, low/normal events are dropped
-//!   with explicit `telemetry.dropped` accounting while critical events are delivered inline so they
-//!   are never silently lost (optimistic broadcast-ack model).
+//!   the task holds the events an earlier run spooled and never acked (the backlog) until a
+//!   control connection claims them ([`EventBus::claim_backlog`]); acks wait until it has. Under
+//!   queue pressure, low/normal events are dropped with explicit `telemetry.dropped` accounting
+//!   while critical events are delivered inline so they are never silently lost (optimistic
+//!   broadcast-ack model).
+//!
+//! A subscriber that falls more than the channel's capacity behind misses events. A
+//! [`Subscription`] says so ([`EventDelivery::Lagged`]) and re-sends the critical events it missed,
+//! from the last [`RETAINED_CRITICAL`] the bus keeps.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use sealant_eventlog::Spool;
+use sealant_eventlog::{Spool, SpoolSnapshot};
 use sealant_protocol::{
-    CaptureMethod, Confidence, Encoding, EventEnvelope, EventId, EventPayload, EventPriority,
-    ExecutionId, ProcessId, RequestId, RuntimeId, SCHEMA_VERSION, Sequence, SessionId, StreamKind,
-    StreamOffset, TelemetryDropped,
+    CaptureMethod, Confidence, Encoding, EventDelivery, EventEnvelope, EventId, EventPayload,
+    EventPriority, EventsLagged, ExecutionId, ProcessId, RequestId, RuntimeId, SCHEMA_VERSION,
+    Sequence, SessionId, StreamKind, StreamOffset, TelemetryDropped,
 };
 use sealant_runtime_core::{Clock, IdGenerator};
 use tokio::sync::{broadcast, mpsc};
@@ -99,6 +106,38 @@ impl DropCounters {
     }
 }
 
+/// How many of the latest critical events the bus keeps, to re-send to a subscriber that fell
+/// behind ([`Subscription`]).
+pub const RETAINED_CRITICAL: usize = 1024;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The latest critical events, by broadcast position. Every broadcast happens under this lock and
+/// takes the next position, and a [`Subscription`] notes the position it starts at under it too,
+/// so a subscriber knows exactly which positions a lag skipped.
+#[derive(Debug, Default)]
+struct Retained {
+    /// The position the next broadcast takes.
+    next: u64,
+    /// The latest critical events, oldest first, each with its position.
+    critical: VecDeque<(u64, EventEnvelope)>,
+    /// The position of the newest critical event no longer kept, if one was dropped.
+    dropped_through: Option<u64>,
+}
+
+/// The events an earlier run spooled and never acked.
+#[derive(Debug)]
+enum Backlog {
+    /// There are none, or they were sent: acks run.
+    Done,
+    /// Waiting for a connection to claim them.
+    Waiting(SpoolSnapshot),
+    /// A connection is sending them.
+    Claimed,
+}
+
 #[derive(Debug)]
 struct Durable {
     submit_tx: mpsc::Sender<EventEnvelope>,
@@ -107,6 +146,7 @@ struct Durable {
     high_water: AtomicU64,
     flush_interval: Duration,
     queue_capacity: u64,
+    backlog: Mutex<Backlog>,
 }
 
 #[derive(Debug)]
@@ -126,6 +166,7 @@ pub struct EventBus {
     drops: DropCounters,
     delivery: Delivery,
     sender: broadcast::Sender<EventEnvelope>,
+    retained: Arc<Mutex<Retained>>,
 }
 
 impl EventBus {
@@ -147,6 +188,7 @@ impl EventBus {
             drops: DropCounters::default(),
             delivery: Delivery::Direct,
             sender,
+            retained: Arc::default(),
         }
     }
 
@@ -178,8 +220,10 @@ impl EventBus {
                 high_water: AtomicU64::new(0),
                 flush_interval,
                 queue_capacity: capacity as u64,
+                backlog: Mutex::new(Backlog::Done),
             }),
             sender,
+            retained: Arc::default(),
         }
     }
 
@@ -204,7 +248,7 @@ impl EventBus {
         let Delivery::Durable(durable) = &self.delivery else {
             return;
         };
-        self.replay_spool(durable);
+        self.hold_backlog(durable);
         let mut flush = tokio::time::interval(durable.flush_interval);
         let mut last_drops = 0u64;
         loop {
@@ -215,9 +259,13 @@ impl EventBus {
                 },
                 _ = flush.tick() => {
                     {
-                        let mut spool = durable.spool.lock().unwrap_or_else(|e| e.into_inner());
+                        // The backlog's segments stay until it is sent: an ack could delete them.
+                        let backlog_done = matches!(*lock(&durable.backlog), Backlog::Done);
+                        let mut spool = lock(&durable.spool);
                         let _ = spool.flush();
-                        let _ = spool.ack(durable.high_water.load(Ordering::Relaxed));
+                        if backlog_done {
+                            let _ = spool.ack(durable.high_water.load(Ordering::Relaxed));
+                        }
                     }
                     let total = self.drops.total();
                     if total > last_drops {
@@ -229,8 +277,10 @@ impl EventBus {
         }
     }
 
-    fn replay_spool(&self, durable: &Durable) {
-        let mut spool = durable.spool.lock().unwrap_or_else(|e| e.into_inner());
+    /// Keep the events an earlier run spooled and never acked for [`EventBus::claim_backlog`].
+    /// Broadcasting them now would reach no one: no control connection is up this early in boot.
+    fn hold_backlog(&self, durable: &Durable) {
+        let spool = &mut *lock(&durable.spool);
         // A spool written by an older daemon can hold `process.started` events with their argument
         // text. Rewrite them on disk before anything is replayed, so the text neither stays in the
         // active segment (which an ack never deletes) nor reaches a subscriber.
@@ -247,29 +297,55 @@ impl EventBus {
                  acknowledged and deleted"
             ),
         }
-        let result = spool.replay(|record| {
-            if let Ok(mut env) = sealant_protocol::decode_event(&record.payload) {
-                // The rewrite above already did this, unless it failed.
-                env.payload.withhold_args();
-                durable
-                    .high_water
-                    .fetch_max(env.sequence.get(), Ordering::Relaxed);
-                let _ = self.sender.send(env);
-            }
-        });
-        match result {
-            Ok(stats) if stats.records > 0 => {
+        match spool.snapshot() {
+            Ok(snapshot) if snapshot.record_count() > 0 => {
                 tracing::info!(
-                    replayed = stats.records,
-                    corrupt = stats.corrupt_segments,
-                    truncated_tail = stats.truncated_tail,
-                    "replayed spooled events on startup"
+                    records = snapshot.record_count(),
+                    "spooled events from an earlier run wait for a client to replay them"
                 );
+                *lock(&durable.backlog) = Backlog::Waiting(snapshot);
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "spool replay failed"),
+            Err(error) => tracing::warn!(%error, "spooled events could not be read"),
         }
-        let _ = spool.ack(durable.high_water.load(Ordering::Relaxed));
+    }
+
+    /// Take the events an earlier run spooled and never acked, to send them to one client. `None`
+    /// when there are none, they were already sent, another claim is sending them, or the bus is
+    /// not durable. Dropping the claim before [`BacklogClaim::finish`] hands every event back for
+    /// the next claim; the spool keeps them (no ack deletes them) until one finishes.
+    #[must_use]
+    pub fn claim_backlog(self: &Arc<Self>) -> Option<BacklogClaim> {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return None;
+        };
+        let mut backlog = lock(&durable.backlog);
+        if !matches!(*backlog, Backlog::Waiting(_)) {
+            return None;
+        }
+        let Backlog::Waiting(snapshot) = std::mem::replace(&mut *backlog, Backlog::Claimed) else {
+            return None;
+        };
+        Some(BacklogClaim {
+            bus: self.clone(),
+            snapshot: Some(snapshot),
+        })
+    }
+
+    fn backlog_finished(&self, max_sequence: Option<u64>) {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return;
+        };
+        if let Some(sequence) = max_sequence {
+            durable.high_water.fetch_max(sequence, Ordering::Relaxed);
+        }
+        *lock(&durable.backlog) = Backlog::Done;
+    }
+
+    fn backlog_returned(&self, snapshot: SpoolSnapshot) {
+        if let Delivery::Durable(durable) = &self.delivery {
+            *lock(&durable.backlog) = Backlog::Waiting(snapshot);
+        }
     }
 
     fn deliver_durable(&self, durable: &Durable, env: EventEnvelope) {
@@ -282,8 +358,24 @@ impl EventBus {
                 tracing::warn!(%error, seq, "spool append failed");
             }
         }
-        let _ = self.sender.send(env);
+        self.broadcast(env);
         durable.high_water.fetch_max(seq, Ordering::Relaxed);
+    }
+
+    /// Send `env` to every subscriber, keeping it for a lagging [`Subscription`] if it is critical.
+    fn broadcast(&self, env: EventEnvelope) {
+        let mut retained = lock(&self.retained);
+        let position = retained.next;
+        retained.next += 1;
+        if env.priority() == EventPriority::Critical {
+            if retained.critical.len() == RETAINED_CRITICAL
+                && let Some((dropped, _)) = retained.critical.pop_front()
+            {
+                retained.dropped_through = Some(dropped);
+            }
+            retained.critical.push_back((position, env.clone()));
+        }
+        let _ = self.sender.send(env);
     }
 
     fn emit_drop_report(&self, count: u64) {
@@ -297,7 +389,7 @@ impl EventBus {
                 priority: EventPriority::Normal,
             }),
         );
-        let _ = self.sender.send(envelope);
+        self.broadcast(envelope);
     }
 
     fn build_envelope(
@@ -399,9 +491,7 @@ impl EventBus {
         let event_id = envelope.event_id.clone();
         self.emitted.fetch_add(1, Ordering::Relaxed);
         match &self.delivery {
-            Delivery::Direct => {
-                let _ = self.sender.send(envelope);
-            }
+            Delivery::Direct => self.broadcast(envelope),
             Delivery::Durable(durable) => match durable.submit_tx.try_send(envelope) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(env)) => match env.priority() {
@@ -441,10 +531,25 @@ impl EventBus {
         let _ = spool.flush();
     }
 
-    /// Subscribe to the event stream. Each subscriber gets an independent receiver.
+    /// Subscribe to the event stream. Each subscriber gets an independent receiver. A receiver
+    /// that falls behind only learns how many events it missed; [`EventBus::subscription`] also
+    /// re-sends the critical ones.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
         self.sender.subscribe()
+    }
+
+    /// Subscribe to the event stream, with word of every gap and the critical events in it.
+    #[must_use]
+    pub fn subscription(&self) -> Subscription {
+        let retained = lock(&self.retained);
+        Subscription {
+            rx: self.sender.subscribe(),
+            retained: self.retained.clone(),
+            position: retained.next,
+            last_sequence: None,
+            resend: VecDeque::new(),
+        }
     }
 
     /// Total events published since startup.
@@ -495,6 +600,104 @@ impl EventBus {
                 .lock()
                 .map(|s| s.total_bytes())
                 .unwrap_or_else(|e| e.into_inner().total_bytes()),
+        }
+    }
+}
+
+/// One subscriber's view of the event stream ([`EventBus::subscription`]): every event in order,
+/// and where it fell behind and missed some, a [`EventDelivery::Lagged`] notice followed by the
+/// critical events it missed that the bus still keeps ([`RETAINED_CRITICAL`]).
+#[derive(Debug)]
+pub struct Subscription {
+    rx: broadcast::Receiver<EventEnvelope>,
+    retained: Arc<Mutex<Retained>>,
+    /// The broadcast position of the next event `rx` yields.
+    position: u64,
+    /// The sequence of the last event `rx` yielded (a re-sent one does not count).
+    last_sequence: Option<Sequence>,
+    resend: VecDeque<EventEnvelope>,
+}
+
+impl Subscription {
+    /// The next delivery, or `None` once the bus is gone.
+    pub async fn recv(&mut self) -> Option<EventDelivery> {
+        // A re-sent event is older than the gap it fills: it moves no cursor.
+        if let Some(env) = self.resend.pop_front() {
+            return Some(EventDelivery::Event(env));
+        }
+        match self.rx.recv().await {
+            Ok(env) => {
+                self.position += 1;
+                self.last_sequence = Some(env.sequence);
+                Some(EventDelivery::Event(env))
+            }
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                // The receiver skipped positions `from..to` and resumes at `to`.
+                let from = self.position;
+                let to = from + missed;
+                self.position = to;
+                let retained = lock(&self.retained);
+                self.resend = retained
+                    .critical
+                    .iter()
+                    .filter(|(position, _)| (from..to).contains(position))
+                    .map(|(_, env)| env.clone())
+                    .collect();
+                let resent_all_critical = retained
+                    .dropped_through
+                    .is_none_or(|dropped| dropped < from);
+                Some(EventDelivery::Lagged(EventsLagged {
+                    missed,
+                    after_sequence: self.last_sequence,
+                    resent: self.resend.len() as u64,
+                    resent_all_critical,
+                }))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}
+
+/// The events an earlier run spooled and never acked, claimed by one client
+/// ([`EventBus::claim_backlog`]). Dropped before [`BacklogClaim::finish`], it hands them all back.
+#[derive(Debug)]
+pub struct BacklogClaim {
+    bus: Arc<EventBus>,
+    snapshot: Option<SpoolSnapshot>,
+}
+
+impl BacklogClaim {
+    /// The next spooled event, oldest first, or `None` once all are read. A record that does not
+    /// decode as an event is skipped. Process argument text is withheld, as on any event.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the spool cannot be read; drop the claim to hand the events back.
+    pub fn next_event(&mut self) -> std::io::Result<Option<EventEnvelope>> {
+        let Some(snapshot) = self.snapshot.as_mut() else {
+            return Ok(None);
+        };
+        while let Some(record) = snapshot.next_record()? {
+            if let Ok(mut env) = sealant_protocol::decode_event(&record.payload) {
+                // `hold_backlog` rewrote them on disk already, unless it failed.
+                env.payload.withhold_args();
+                return Ok(Some(env));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every event was sent: the spool may delete them once acks reach them.
+    pub fn finish(mut self) {
+        let max_sequence = self.snapshot.take().and_then(|s| s.max_sequence());
+        self.bus.backlog_finished(max_sequence);
+    }
+}
+
+impl Drop for BacklogClaim {
+    fn drop(&mut self) {
+        if let Some(mut snapshot) = self.snapshot.take() {
+            snapshot.rewind();
+            self.bus.backlog_returned(snapshot);
         }
     }
 }
@@ -585,47 +788,111 @@ mod tests {
         assert_eq!(bus.emitted(), 1);
     }
 
+    /// The backlog, once the delivery task has read it at start.
+    async fn claim(bus: &Arc<EventBus>) -> BacklogClaim {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(claim) = bus.claim_backlog() {
+                    return claim;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the backlog is held")
+    }
+
+    fn drain(claim: &mut BacklogClaim) -> Vec<EventEnvelope> {
+        let mut events = Vec::new();
+        while let Some(env) = claim.next_event().expect("read") {
+            events.push(env);
+        }
+        events
+    }
+
+    fn tiny_spool(dir: PathBuf) -> Spool {
+        Spool::open(SpoolConfig {
+            dir,
+            segment_bytes: 64,
+            disk_limit_bytes: 1 << 30,
+            max_payload_bytes: 1 << 20,
+            fsync: FsyncPolicy::Never,
+        })
+        .expect("spool")
+    }
+
     #[tokio::test]
-    async fn durable_replays_spooled_records_on_start() {
+    async fn an_earlier_runs_spool_waits_for_a_claim_and_is_kept_until_one_finishes() {
         let dir = tempfile::tempdir().expect("tmp");
-        // Pre-seed the spool with one un-acked event (as if it survived a crash before delivery).
         let rt = new_runtime_id();
         let clock = Arc::new(Clock::new());
         let idgen = Arc::new(IdGenerator::new(&rt));
+        // Three un-acked events in three segments, as a crash before delivery left them.
         let seed = EventBus::new(rt.clone(), clock.clone(), idgen.clone(), 8);
-        // Build an envelope via the seed bus and write its bytes into the spool directly.
-        let envelope = seed.build_envelope(
-            &Correlation::new(),
-            CaptureMethod::Internal,
-            Confidence::Observed,
-            heartbeat(),
-        );
+        let mut seeded = Vec::new();
         {
-            let mut spool = open_spool(dir.path().into());
-            let bytes = sealant_protocol::encode_event(&envelope);
-            spool
-                .append(envelope.sequence.get(), 0, &bytes)
-                .expect("append");
+            let mut spool = tiny_spool(dir.path().into());
+            for _ in 0..3 {
+                let envelope = seed.build_envelope(
+                    &Correlation::new(),
+                    CaptureMethod::Internal,
+                    Confidence::Observed,
+                    heartbeat(),
+                );
+                let bytes = sealant_protocol::encode_event(&envelope);
+                spool
+                    .append(envelope.sequence.get(), 0, &bytes)
+                    .expect("append");
+                seeded.push(envelope.event_id);
+            }
             spool.flush().expect("flush");
+            assert_eq!(spool.segment_count(), 3);
         }
 
-        // A fresh durable bus over the same dir should replay it on start.
         let bus = Arc::new(EventBus::durable(
             rt,
             clock,
             idgen,
             64,
-            open_spool(dir.path().into()),
-            Duration::from_millis(50),
+            tiny_spool(dir.path().into()),
+            Duration::from_millis(10),
         ));
-        let mut rx = bus.subscribe();
+        // A subscriber up before the start, as nothing is at boot, still gets none of them: they
+        // are not broadcast into an empty room.
+        let mut early = bus.subscribe();
         bus.start_delivery();
+        let mut first = claim(&bus).await;
+        assert!(early.try_recv().is_err());
+        assert!(bus.claim_backlog().is_none(), "one claim at a time");
 
-        let replayed = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("no timeout")
-            .expect("event");
-        assert_eq!(replayed.sequence, envelope.sequence);
+        // A client that goes away part way hands the whole backlog back.
+        assert!(first.next_event().expect("read").is_some());
+        drop(first);
+        // Flush ticks pass while it waits, and delete nothing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let segments = std::fs::read_dir(dir.path()).expect("dir").count();
+        assert_eq!(segments, 3, "no ack deletes the backlog");
+
+        let mut second = claim(&bus).await;
+        let ids: Vec<_> = drain(&mut second).into_iter().map(|e| e.event_id).collect();
+        assert_eq!(ids, seeded);
+        second.finish();
+        assert!(bus.claim_backlog().is_none(), "sent once");
+
+        // Acks run again: the older segments go.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::fs::read_dir(dir.path()).expect("dir").count() > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the sent backlog is acked");
+    }
+
+    #[test]
+    fn a_bus_with_nothing_spooled_has_no_backlog() {
+        let bus = Arc::new(direct_bus());
+        assert!(bus.claim_backlog().is_none());
     }
 
     const MARKER: &[u8] = b"withheld-marker-7f3a";
@@ -760,21 +1027,125 @@ mod tests {
             tiny(dir.path().into()),
             Duration::from_millis(50),
         ));
-        let mut rx = bus.subscribe();
         bus.start_delivery();
-        for envelope in &seeded {
-            let replayed = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                .await
-                .expect("no timeout")
-                .expect("event");
+        let replayed = drain(&mut claim(&bus).await);
+        assert_eq!(replayed.len(), seeded.len());
+        for (replayed, envelope) in replayed.iter().zip(&seeded) {
             assert_eq!(replayed.sequence, envelope.sequence);
             assert_eq!(replayed.event_id, envelope.event_id);
-            assert_withheld(&replayed);
+            assert_withheld(replayed);
         }
-        // The rewrite precedes the replay, so it is done once the events arrived.
+        // The rewrite precedes the claim, so it is done once the backlog can be claimed.
         let on_disk = dir_bytes(dir.path());
         assert!(!on_disk.is_empty(), "the active segment stays");
         assert!(!contains_marker(&on_disk));
+    }
+
+    fn exited() -> EventPayload {
+        EventPayload::ProcessExited(sealant_protocol::ProcessExited {
+            exit_code: Some(0),
+            signal: None,
+            reason: sealant_protocol::ExitReason::Exited,
+            duration_micros: 1,
+        })
+    }
+
+    fn publish(bus: &EventBus, payload: EventPayload) -> EventId {
+        bus.publish(
+            &Correlation::new(),
+            CaptureMethod::Internal,
+            Confidence::Observed,
+            payload,
+        )
+    }
+
+    async fn next(subscription: &mut Subscription) -> EventDelivery {
+        tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .expect("no timeout")
+            .expect("the bus is up")
+    }
+
+    fn event(delivery: EventDelivery) -> EventEnvelope {
+        match delivery {
+            EventDelivery::Event(env) => env,
+            EventDelivery::Lagged(lagged) => panic!("expected an event, got {lagged:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lapped_subscriber_is_told_and_gets_the_critical_events_it_missed() {
+        let rt = new_runtime_id();
+        let bus = EventBus::new(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            4,
+        );
+        let mut subscription = bus.subscription();
+        let first = publish(&bus, heartbeat());
+        assert_eq!(event(next(&mut subscription).await).event_id, first);
+
+        // Ten events into a channel of four while the subscriber reads none: the six oldest are
+        // lapped, and two process exits are among them.
+        let mut published = Vec::new();
+        for i in 0..10 {
+            let payload = if i == 1 || i == 4 {
+                exited()
+            } else {
+                heartbeat()
+            };
+            published.push(publish(&bus, payload));
+        }
+        match next(&mut subscription).await {
+            EventDelivery::Lagged(lagged) => assert_eq!(
+                lagged,
+                EventsLagged {
+                    missed: 6,
+                    after_sequence: Some(Sequence(0)),
+                    resent: 2,
+                    resent_all_critical: true,
+                }
+            ),
+            other => panic!("expected the lag notice, got {other:?}"),
+        }
+        // The missed exits, in order, then the four the channel kept: none twice.
+        let mut rest = Vec::new();
+        for _ in 0..6 {
+            rest.push(event(next(&mut subscription).await).event_id);
+        }
+        let mut expected = vec![published[1].clone(), published[4].clone()];
+        expected.extend(published[6..].iter().cloned());
+        assert_eq!(rest, expected);
+
+        // Caught up: the next event arrives as it is.
+        let after = publish(&bus, exited());
+        assert_eq!(event(next(&mut subscription).await).event_id, after);
+    }
+
+    #[tokio::test]
+    async fn a_lag_past_the_kept_critical_events_says_some_were_not_resent() {
+        let rt = new_runtime_id();
+        let bus = EventBus::new(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            4,
+        );
+        let mut subscription = bus.subscription();
+        let published: Vec<_> = (0..RETAINED_CRITICAL + 8)
+            .map(|_| publish(&bus, exited()))
+            .collect();
+        let EventDelivery::Lagged(lagged) = next(&mut subscription).await else {
+            panic!("expected the lag notice");
+        };
+        assert!(!lagged.resent_all_critical);
+        assert_eq!(lagged.after_sequence, None);
+        assert_eq!(lagged.missed, (published.len() - 4) as u64);
+        // Only the newest are kept: what is re-sent is the tail of what was missed.
+        assert_eq!(lagged.resent, (RETAINED_CRITICAL - 4) as u64);
+        let first = event(next(&mut subscription).await).event_id;
+        assert_eq!(first, published[published.len() - RETAINED_CRITICAL]);
     }
 
     #[tokio::test]

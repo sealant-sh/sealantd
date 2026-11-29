@@ -11,13 +11,15 @@ use sealant_protocol::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::frame::{FrameError, read_frame, write_frame};
-use crate::service::{ChannelRegistry, CloserRegistry, ConnHandle, ControlService};
+use crate::service::{
+    ChannelRegistry, CloserRegistry, ConnHandle, ControlService, EventSubscription as _,
+};
 
 /// Per-connection outbound queue capacity (responses + forwarded events).
 pub const OUTBOUND_CAPACITY: usize = 256;
@@ -220,7 +222,9 @@ pub async fn handle_connection<S, R, W>(
         }
     });
 
-    // Forwarder task: fan telemetry events into the outbound queue for this connection.
+    // Forwarder task: fan telemetry events into the outbound queue for this connection. When the
+    // connection falls behind the event stream, the subscription says so, and the notice goes to
+    // the client in place of the events it missed, so it knows to look again.
     let mut events = service.subscribe_events();
     let event_tx = out_tx.clone();
     let stop_events = conn.stop_events.clone();
@@ -231,23 +235,24 @@ pub async fn handle_connection<S, R, W>(
                 () = stop_events.notified() => break,
                 received = events.recv() => received,
             };
-            match received {
-                Ok(envelope) => {
-                    if event_tx.send(ServerMessage::Event(envelope)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                    // Drop accounting is the telemetry pipeline's responsibility; keep serving.
-                    tracing::warn!(dropped, "event subscriber lagged");
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
+            let Some(delivery) = received else { break };
+            if let sealant_protocol::EventDelivery::Lagged(lagged) = &delivery {
+                tracing::warn!(
+                    missed = lagged.missed,
+                    resent = lagged.resent,
+                    resent_all_critical = lagged.resent_all_critical,
+                    "event subscriber lagged"
+                );
+            }
+            if event_tx.send(delivery.into()).await.is_err() {
+                break;
             }
         }
     });
 
-    // Reader loop runs in the current task. A forward's open can wait on a dial for seconds, so
-    // it runs beside the loop, which keeps reading the connection's other frames and its close.
+    // Reader loop runs in the current task. A forward's open can wait on a dial for seconds, and
+    // the spooled backlog can be long, so they run beside the loop, which keeps reading the
+    // connection's other frames and its close.
     let mut beside = JoinSet::new();
     loop {
         tokio::select! {
@@ -261,8 +266,12 @@ pub async fn handle_connection<S, R, W>(
                 match frame {
                     Ok(Some(body)) => {
                         match decode_inbound(&body) {
+                            // A forward's dial, and the spooled backlog, which can be long.
                             Inbound::Request(request)
-                                if matches!(request.command, Command::OpenForward(_)) =>
+                                if matches!(
+                                    request.command,
+                                    Command::OpenForward(_) | Command::EventsReplaySpooled
+                                ) =>
                             {
                                 let (service, conn) = (service.clone(), conn.clone());
                                 beside.spawn(async move {
@@ -460,11 +469,13 @@ pub async fn serve_stdio<S: ControlService>(service: Arc<S>, shutdown: watch::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::BroadcastEvents;
     use sealant_protocol::{
         CaptureMethod, ChannelId, Command, CommandResult, Confidence, ControlRequest,
         EventEnvelope, EventId, EventPayload, MonotonicNanos, RuntimeHeartbeat, RuntimeId,
         RuntimeState, Sequence, StreamFrame, StreamPayload, WallClockMicros, encode_client,
     };
+    use tokio::sync::broadcast;
 
     struct MockService {
         events: broadcast::Sender<EventEnvelope>,
@@ -486,8 +497,9 @@ mod tests {
                 ),
             }
         }
-        fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope> {
-            self.events.subscribe()
+        type Events = BroadcastEvents;
+        fn subscribe_events(&self) -> BroadcastEvents {
+            self.events.subscribe().into()
         }
         fn max_frame_bytes(&self) -> u32 {
             64 * 1024
@@ -583,8 +595,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             ControlResponse::ok_with(request.request_id, CommandResult::Accepted)
         }
-        fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope> {
-            self.events.subscribe()
+        type Events = BroadcastEvents;
+        fn subscribe_events(&self) -> BroadcastEvents {
+            self.events.subscribe().into()
         }
         fn max_frame_bytes(&self) -> u32 {
             64 * 1024
@@ -714,8 +727,9 @@ mod tests {
             });
             ControlResponse::ok_with(request.request_id, CommandResult::Accepted)
         }
-        fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope> {
-            self.events.subscribe()
+        type Events = BroadcastEvents;
+        fn subscribe_events(&self) -> BroadcastEvents {
+            self.events.subscribe().into()
         }
         fn max_frame_bytes(&self) -> u32 {
             64 * 1024
@@ -747,10 +761,14 @@ mod tests {
             ServerMessage::Response(_)
         ));
 
-        // Send three inbound Data frames; they must echo back in order.
+        // Send three inbound Data frames; they must echo back in order. A window update between
+        // them, as an older gateway sends, changes nothing: credits are not used.
         for i in 0..3u8 {
             let frame = StreamFrame::data(ChannelId::new("chan_echo"), u64::from(i), vec![i; 4]);
             let body = encode_client(&ClientMessage::Stream(frame));
+            write_frame(&mut client, &body, 64 * 1024).await.expect("w");
+            let credit = StreamFrame::window_update(ChannelId::new("chan_echo"), 0, 4096);
+            let body = encode_client(&ClientMessage::Stream(credit));
             write_frame(&mut client, &body, 64 * 1024).await.expect("w");
         }
         for i in 0..3u8 {
@@ -772,6 +790,49 @@ mod tests {
             }
         }
 
+        drop(client);
+        let _ = conn.await;
+    }
+
+    async fn read(client: &mut tokio::io::DuplexStream) -> ServerMessage {
+        let body = read_frame(client, 64 * 1024).await.expect("r").expect("s");
+        sealant_protocol::decode_server(&body).expect("de")
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_falls_behind_the_events_is_told_how_many_it_missed() {
+        let (events_tx, _) = broadcast::channel(4);
+        let service = Arc::new(MockService {
+            events: events_tx.clone(),
+        });
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(service, server_read, server_write, sd_rx));
+        // Let the connection subscribe, then deliver one event so it has a place in the stream.
+        tokio::task::yield_now().await;
+        events_tx.send(heartbeat(0)).expect("broadcast");
+        assert!(
+            matches!(read(&mut client).await, ServerMessage::Event(e) if e.sequence == Sequence(0))
+        );
+
+        // A burst the connection cannot keep up with: the test runtime has one thread, so the
+        // forwarder runs only after all ten are sent, and the channel holds four.
+        for seq in 1..=10 {
+            events_tx.send(heartbeat(seq)).expect("broadcast");
+        }
+        match read(&mut client).await {
+            ServerMessage::EventsLagged(lagged) => {
+                assert_eq!(lagged.missed, 6);
+                assert_eq!(lagged.after_sequence, Some(Sequence(0)));
+            }
+            other => panic!("expected the lag notice, got {other:?}"),
+        }
+        for seq in 7..=10 {
+            assert!(
+                matches!(read(&mut client).await, ServerMessage::Event(e) if e.sequence == Sequence(seq))
+            );
+        }
         drop(client);
         let _ = conn.await;
     }

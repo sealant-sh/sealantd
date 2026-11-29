@@ -26,8 +26,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use sealant_protocol::{
-    CapturePolicy, EnvVar, EventPayload, ExecArgs, ExecutionId, NetworkMode, ProcessId,
-    RuntimeState,
+    CapturePolicy, EnvVar, EventDelivery, EventPayload, ExecArgs, ExecutionId, NetworkMode,
+    ProcessId, RuntimeState,
 };
 use sealant_runtime_core::{RuntimeConfig, new_runtime_id};
 use tokio::sync::watch;
@@ -794,7 +794,7 @@ async fn boot_serve(
 
     // Step 15: launch the harness through exec so its telemetry is captured. Subscribe to the bus
     // BEFORE launching so a fast exit cannot be missed (the broadcast bus does not replay).
-    let mut harness_events = runtime.event_subscriber();
+    let mut harness_events = runtime.event_subscription();
     let harness_process_id = match launch_harness(&runtime, &config) {
         Ok(id) => id,
         Err(error) => {
@@ -1029,7 +1029,7 @@ async fn run_lifecycle_step(
     let arg_count = args.args.len();
     let arg_lengths: Vec<usize> = args.args.iter().map(String::len).collect();
     // Subscribe before spawning so a fast-exiting step's `process.exited` is not missed.
-    let mut events = runtime.event_subscriber();
+    let mut events = runtime.event_subscription();
     let accepted = match runtime.spawn_managed(args) {
         Ok(accepted) => accepted,
         Err(error) => {
@@ -1140,14 +1140,15 @@ enum ExitStatus {
 
 /// Await a managed process's `process.exited` event on an already-open subscription and classify
 /// it. The subscription MUST be created before the process is spawned, otherwise a fast exit can be
-/// missed (the broadcast bus does not replay).
+/// missed (the broadcast bus does not replay). Output that floods the bus past the subscription
+/// does not lose the exit: the subscription re-sends the critical events it missed.
 async fn await_exit_on(
-    events: &mut tokio::sync::broadcast::Receiver<sealant_protocol::EventEnvelope>,
+    events: &mut sealant_telemetry::Subscription,
     process_id: &ProcessId,
 ) -> ExitStatus {
     loop {
         match events.recv().await {
-            Ok(envelope) => {
+            Some(EventDelivery::Event(envelope)) => {
                 if envelope.process_id.as_ref() == Some(process_id)
                     && let EventPayload::ProcessExited(exited) = &envelope.payload
                 {
@@ -1160,8 +1161,17 @@ async fn await_exit_on(
                     return ExitStatus::Lost;
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return ExitStatus::Lost,
+            Some(EventDelivery::Lagged(lagged)) => {
+                if !lagged.resent_all_critical {
+                    tracing::warn!(
+                        process_id = process_id.as_str(),
+                        missed = lagged.missed,
+                        "the boot supervisor fell behind the events past the critical ones the \
+                         bus keeps; an exit among them is not seen"
+                    );
+                }
+            }
+            None => return ExitStatus::Lost,
         }
     }
 }

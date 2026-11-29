@@ -12,4 +12,4 @@ pub mod record;
 pub mod spool;
 
 pub use record::{Record, RecordError};
-pub use spool::{FsyncPolicy, ReplayStats, Spool, SpoolConfig, SpoolError};
+pub use spool::{FsyncPolicy, ReplayStats, Spool, SpoolConfig, SpoolError, SpoolSnapshot};

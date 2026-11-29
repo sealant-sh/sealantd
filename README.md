@@ -135,8 +135,15 @@ The daemon runs as root, and so does every process it starts, unless the request
 - `exec` and `openSession` take `secretEnv`: variables for the process they start and no other,
   each value masked in everything recorded of that process. A refused entry starts nothing, and
   the error names its index and rule, never its name or value.
-- `runtime.getCapabilities` names `dotfiles.user`, `exec.user`, `forward.owner`,
-  `process.secret-env.v1`, `restore.owner_map` and `sftp.user` in `supports`.
+- With a spool (`--spool-dir`), what an earlier run spooled and no client received waits for
+  `events.replaySpooled`, which sends it once to the connection that asks
+  (`events.spool-replay.v1`).
+- A connection that falls behind the events gets an `EventsLagged` notice where it missed some,
+  then the critical ones among them (`process.exited` and the like) that the daemon still holds
+  (`events.lagged.v1`).
+- `runtime.getCapabilities` names `dotfiles.user`, `events.lagged.v1`, `events.spool-replay.v1`,
+  `exec.user`, `forward.owner`, `process.secret-env.v1`, `restore.owner_map` and `sftp.user` in
+  `supports`.
   `sealantd capabilities --json` prints the same, with the version, without booting, for an image
   build to record.
 

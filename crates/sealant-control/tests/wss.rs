@@ -79,8 +79,9 @@ impl ControlService for EchoService {
             ),
         }
     }
-    fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope> {
-        self.events.subscribe()
+    type Events = sealant_control::BroadcastEvents;
+    fn subscribe_events(&self) -> Self::Events {
+        self.events.subscribe().into()
     }
     fn max_frame_bytes(&self) -> u32 {
         MAX
@@ -297,7 +298,8 @@ async fn recv_response(ws: &mut Ws, buffer: &mut Vec<u8>) -> ControlResponse {
     loop {
         match recv(ws, buffer).await.expect("message before close") {
             ServerMessage::Response(response) => return response,
-            ServerMessage::Event(_) | ServerMessage::Stream(_) => {}
+            ServerMessage::Event(_) | ServerMessage::Stream(_) | ServerMessage::EventsLagged(_) => {
+            }
         }
     }
 }

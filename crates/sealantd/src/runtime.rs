@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use sealant_control::{ConnHandle, ControlService};
+use sealant_control::{ConnHandle, ControlService, EventSubscription};
 use sealant_eventlog::{FsyncPolicy, Spool, SpoolConfig};
 use sealant_fs::snapshot::SnapshotConfig;
 use sealant_fs::{FilesystemConfig, FilesystemRuntime};
@@ -18,8 +18,8 @@ use sealant_protocol::{
     ControlResponse, EventEnvelope, EventPayload, ExecutionId, Feature, FeatureMatrix,
     FeatureState, ForwardBindingRefusal, ForwardOpened, ForwardProtocol, HealthReport, NetworkMode,
     ProcessAttached, ProcessId, ProcessList, ProcessState, RuntimeHeartbeat, RuntimeMetrics,
-    RuntimeState, RuntimeStateChanged, SCHEMA_VERSION, SftpOpened, ShutdownAccepted, Signal,
-    StreamAttached,
+    RuntimeState, RuntimeStateChanged, SCHEMA_VERSION, ServerMessage, SftpOpened, ShutdownAccepted,
+    Signal, SpooledEventsReplayed, StreamAttached,
 };
 use sealant_pty::{SessionRegistry, SessionRuntime};
 use sealant_runtime_core::{Clock, IdGenerator, Redactor, RuntimeConfig, RuntimeStatus};
@@ -49,6 +49,11 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   process (its output, a session's input and journal, the spool) until its readers end; a
 ///   refused entry starts nothing. A daemon without it ignores the field, so a client sends it
 ///   only to one that names it.
+/// - `events.lagged.v1`: a connection that falls behind the event stream gets an `EventsLagged`
+///   notice where it missed events, then the critical ones among them the bus still keeps
+///   ([`sealant_telemetry::Subscription`]).
+/// - `events.spool-replay.v1`: `events.replaySpooled` sends what an earlier run spooled and no
+///   client received ([`sealant_telemetry::EventBus::claim_backlog`]).
 /// - `sftp.user`: `openSftp` takes a `user` too: the `sftp-server` runs as them, admitted as for
 ///   `exec`.
 /// - `restore.owner_map`: a capture restore takes an owner map (`SEALANT_CAPTURE_OWNER_MAP`),
@@ -58,6 +63,8 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `sealantd capabilities --json` prints the same list without booting.
 pub const SUPPORTS: &[&str] = &[
     "dotfiles.user",
+    "events.lagged.v1",
+    "events.spool-replay.v1",
     "exec.user",
     "forward.owner",
     "process.secret-env.v1",
@@ -1084,6 +1091,13 @@ impl Runtime {
         self.bus.subscribe()
     }
 
+    /// Subscribe to the telemetry event bus, with word of every gap and the critical events in it
+    /// re-sent (the boot supervisor awaits a managed process's `process.exited` on one).
+    #[must_use]
+    pub fn event_subscription(&self) -> sealant_telemetry::Subscription {
+        self.bus.subscription()
+    }
+
     /// The default execution id, when configured.
     #[must_use]
     pub fn default_execution_id(&self) -> Option<ExecutionId> {
@@ -1608,13 +1622,65 @@ impl Runtime {
             | Command::OpenForward(_)
             | Command::CloseForward { .. }
             | Command::OpenSftp(_)
-            | Command::CloseSftp { .. } => ControlResponse::error(
+            | Command::CloseSftp { .. }
+            | Command::EventsReplaySpooled => ControlResponse::error(
                 rid,
                 ControlError::unknown_command(
                     "streaming command requires a connection-scoped writer".to_owned(),
                 ),
             ),
         }
+    }
+
+    /// `events.replaySpooled`: send this connection, as events, what an earlier run spooled and
+    /// no client received, then say how many. A connection that closes first, or a spool that
+    /// cannot be read, hands the whole backlog back for the next ask ([`BacklogClaim`]).
+    ///
+    /// [`BacklogClaim`]: sealant_telemetry::BacklogClaim
+    async fn replay_spooled(
+        &self,
+        rid: sealant_protocol::RequestId,
+        conn: &ConnHandle,
+    ) -> ControlResponse {
+        let replayed = |events| {
+            ControlResponse::ok_with(
+                rid.clone(),
+                CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events }),
+            )
+        };
+        let Some(mut claim) = self.bus.claim_backlog() else {
+            return replayed(0);
+        };
+        let mut events = 0;
+        loop {
+            let env = match claim.next_event() {
+                Ok(Some(env)) => env,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "spooled events could not be read; they stay spooled");
+                    return ControlResponse::error(
+                        rid,
+                        ControlError::internal("the spooled events could not be read"),
+                    );
+                }
+            };
+            let sent = tokio::select! {
+                () = conn.closed.cancelled() => false,
+                sent = conn.out_tx.send(ServerMessage::Event(env)) => sent.is_ok(),
+            };
+            if !sent {
+                return ControlResponse::error(
+                    rid,
+                    ControlError::internal("the connection closed during the replay"),
+                );
+            }
+            events += 1;
+        }
+        claim.finish();
+        if events > 0 {
+            tracing::info!(events, "replayed spooled events to a client");
+        }
+        replayed(events)
     }
 
     /// The running session an `exec` names, whose marker it may carry.
@@ -1898,8 +1964,9 @@ impl Runtime {
                 conn.deregister_channel(&channel_id).await;
                 ControlResponse::accepted(rid)
             }
+            Command::EventsReplaySpooled => self.replay_spooled(rid, conn).await,
 
-            // Unreachable: handle_on_connection only routes the six streaming commands here.
+            // Unreachable: handle_on_connection only routes the streaming commands here.
             other => ControlResponse::error(
                 rid,
                 ControlError::unknown_command(format!(
@@ -1951,6 +2018,19 @@ impl Runtime {
     }
 }
 
+/// A control connection's events: the bus's [`Subscription`], which re-sends the critical events
+/// a connection that falls behind missed.
+///
+/// [`Subscription`]: sealant_telemetry::Subscription
+#[derive(Debug)]
+pub struct ControlEvents(sealant_telemetry::Subscription);
+
+impl EventSubscription for ControlEvents {
+    async fn recv(&mut self) -> Option<sealant_protocol::EventDelivery> {
+        self.0.recv().await
+    }
+}
+
 impl ControlService for Runtime {
     async fn handle_on_connection(
         &self,
@@ -1966,14 +2046,17 @@ impl ControlService for Runtime {
             | Command::OpenForward(_)
             | Command::CloseForward { .. }
             | Command::OpenSftp(_)
-            | Command::CloseSftp { .. } => self.dispatch_streaming(request, conn).await,
+            | Command::CloseSftp { .. }
+            | Command::EventsReplaySpooled => self.dispatch_streaming(request, conn).await,
             Command::Exec(args) if args.attach => self.dispatch_streaming(request, conn).await,
             _ => self.dispatch(request).await,
         }
     }
 
-    fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope> {
-        self.bus.subscribe()
+    type Events = ControlEvents;
+
+    fn subscribe_events(&self) -> ControlEvents {
+        ControlEvents(self.bus.subscription())
     }
 
     fn max_frame_bytes(&self) -> u32 {
