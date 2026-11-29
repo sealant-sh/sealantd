@@ -613,6 +613,7 @@ pub struct Subscription {
     retained: Arc<Mutex<Retained>>,
     /// The broadcast position of the next event `rx` yields.
     position: u64,
+    /// The sequence of the last event `rx` yielded (a re-sent one does not count).
     last_sequence: Option<Sequence>,
     resend: VecDeque<EventEnvelope>,
 }
@@ -620,8 +621,8 @@ pub struct Subscription {
 impl Subscription {
     /// The next delivery, or `None` once the bus is gone.
     pub async fn recv(&mut self) -> Option<EventDelivery> {
+        // A re-sent event is older than the gap it fills: it moves no cursor.
         if let Some(env) = self.resend.pop_front() {
-            self.last_sequence = Some(env.sequence);
             return Some(EventDelivery::Event(env));
         }
         match self.rx.recv().await {

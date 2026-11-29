@@ -161,7 +161,8 @@ pub enum ServerMessage {
 pub struct EventsLagged {
     /// Events never sent on this connection.
     pub missed: u64,
-    /// The sequence of the last event sent on the connection before the gap, if any was.
+    /// The sequence of the last event sent in order on the connection before the gap, if any
+    /// was. Critical events re-sent after an earlier notice do not count: they are older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_sequence: Option<Sequence>,
     /// Critical events among the missed ones that follow this notice.

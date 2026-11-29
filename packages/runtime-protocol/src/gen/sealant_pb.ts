@@ -3522,7 +3522,8 @@ export type EventsLagged = Message<"sealant.v1.EventsLagged"> & {
   missed: bigint;
 
   /**
-   * The sequence of the last event sent on this connection before the gap, if any was.
+   * The sequence of the last event sent in order on this connection before the gap, if any was.
+   * Critical events re-sent after an earlier notice do not count: they are older.
    *
    * @generated from field: optional uint64 after_sequence = 2;
    */

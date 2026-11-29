@@ -3,7 +3,7 @@
 // it while a second connection records every event, then tear everything down, on failure and on
 // Ctrl-C too. `--keep` leaves the daemon running and says how to reach and stop it.
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -156,12 +156,20 @@ export const daemon = async (root, { driver, keep, timeoutS = 600, daemonArgs = 
 
   // 3. Ready means a connection that answers health with HEALTHY, not a socket file.
   let observer;
+  // Whether the recorder missed events: the daemon says so on its connection.
+  let recorderLagged = false;
   const ready = await timed("ready", "Wait until the daemon answers healthy", async () => {
     const until = Date.now() + READY_MS;
     let last = "no answer";
     while (Date.now() < until && !exited && !stopped()) {
       try {
-        observer ??= await SealantClient.connect(socket, { retries: 1, delayMs: 0 });
+        observer ??= await SealantClient.connect(socket, {
+          retries: 1,
+          delayMs: 0,
+          onEventsLagged: () => {
+            recorderLagged = true;
+          },
+        });
         const health = await observer.health();
         if (health.state === RuntimeState.HEALTHY) return { detail: `pid ${child.pid}, socket ${socket}` };
         last = `state ${RuntimeState[health.state]}`;
@@ -182,9 +190,18 @@ export const daemon = async (root, { driver, keep, timeoutS = 600, daemonArgs = 
   const recording =
     ready.status === "passed"
       ? (async () => {
-          for await (const event of observer.events()) {
-            eventsOut.write(`${JSON.stringify(toJson(EventEnvelopeSchema, event))}\n`);
-            eventCount++;
+          for (;;) {
+            try {
+              for await (const event of observer.events()) {
+                eventsOut.write(`${JSON.stringify(toJson(EventEnvelopeSchema, event))}\n`);
+                eventCount++;
+              }
+              return;
+            } catch (error) {
+              // Events were lost here: note it and record on.
+              if (error?.name !== "EventsLaggedError") throw error;
+              recorderLagged = true;
+            }
           }
         })().catch(() => {})
       : Promise.resolve();
@@ -284,7 +301,8 @@ export const daemon = async (root, { driver, keep, timeoutS = 600, daemonArgs = 
     else stillThere.push(`scratch directory ${scratch}`);
     left.push(...stillThere);
     process.off("exit", lastResort);
-    const lagged = readFileSync(path.join(root, daemonLog), "utf8").includes("event subscriber lagged");
+    // The recorder's own connection says when it fell behind; a driver may make another lag.
+    const lagged = recorderLagged;
     const detail = `${how}; ${eventCount} event(s) recorded${stragglers.length ? `; killed ${stragglers.length} leftover process(es)` : ""}`;
     if (lagged) return { status: "failed", detail: `${detail}; the daemon dropped events to the recorder, so ${eventsPath} is incomplete` };
     return { status: stillThere.length ? "failed" : "passed", detail };

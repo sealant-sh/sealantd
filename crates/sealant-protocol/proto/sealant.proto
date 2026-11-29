@@ -924,7 +924,8 @@ message ServerMessage {
 // When it is false, a client that waits on one (a `process.exited`) asks for the state instead.
 message EventsLagged {
   uint64 missed = 1;
-  // The sequence of the last event sent on this connection before the gap, if any was.
+  // The sequence of the last event sent in order on this connection before the gap, if any was.
+  // Critical events re-sent after an earlier notice do not count: they are older.
   optional uint64 after_sequence = 2;
   uint64 resent = 3;
   bool resent_all_critical = 4;
