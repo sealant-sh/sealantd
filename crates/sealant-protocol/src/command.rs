@@ -660,6 +660,12 @@ pub enum Command {
         #[serde(rename = "unixEpochNs")]
         unix_epoch_ns: u64,
     },
+    /// Send this connection, as ordinary events, the events an earlier run of the daemon spooled
+    /// and never acknowledged, then answer with how many were sent. The backlog goes to one
+    /// connection: whoever asks first gets it, and later asks get none. A connection that closes
+    /// before every event is sent hands it back whole, for the next ask.
+    #[serde(rename = "events.replaySpooled")]
+    EventsReplaySpooled,
 }
 
 /// What a `capture.flush` waits for.
@@ -730,6 +736,7 @@ impl Command {
             Self::CaptureReplan => "capture.replan",
             Self::DotfilesApply(_) => "dotfiles.apply",
             Self::RuntimeSyncClock { .. } => "runtime.syncClock",
+            Self::EventsReplaySpooled => "events.replaySpooled",
         }
     }
 
@@ -823,6 +830,11 @@ pub const METHODS: &[Method] = &[
         "runtime.syncClock",
         "runtime_sync_clock",
         "sync runtime clock",
+    ),
+    method(
+        "events.replaySpooled",
+        "events_replay_spooled",
+        "replay spooled events",
     ),
 ];
 
@@ -1413,6 +1425,15 @@ pub struct CaptureReplanned {
     pub unchanged: bool,
 }
 
+/// Result of `events.replaySpooled`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SpooledEventsReplayed {
+    /// How many spooled events were sent on the connection before this result (0 when there was
+    /// no backlog, or another connection has it).
+    pub events: u64,
+}
+
 /// Result of `lease.epoch`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1467,6 +1488,8 @@ pub enum CommandResult {
     DotfilesApplied(DotfilesApplied),
     /// Guest wall-clock synchronization outcome.
     ClockSynced(ClockSynced),
+    /// The spooled backlog was sent.
+    SpooledEventsReplayed(SpooledEventsReplayed),
     /// Generic acknowledgement with no data.
     Accepted,
 }

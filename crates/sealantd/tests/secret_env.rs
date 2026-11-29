@@ -187,6 +187,9 @@ async fn a_secret_env_reaches_its_process_and_no_record_holds_its_value() {
                     _ => {}
                 },
                 ServerMessage::Stream(_) => {}
+                ServerMessage::EventsLagged(lagged) => {
+                    panic!("the test connection fell behind: {lagged:?}")
+                }
             }
             // Input goes once both the response naming the process and its first output are in,
             // whichever came first.

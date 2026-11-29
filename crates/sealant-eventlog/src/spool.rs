@@ -2,7 +2,7 @@
 //! disk-usage bound.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read as _, Seek as _, Write};
 use std::path::{Path, PathBuf};
 
 use crate::record::{self, Record, RecordError, encoded_len};
@@ -389,6 +389,30 @@ impl Spool {
         Ok(stats)
     }
 
+    /// Pin the records stored now, to read later with [`SpoolSnapshot::next_record`], as often as
+    /// [`SpoolSnapshot::rewind`] asks. Each segment is opened and its length noted, so records
+    /// appended after this call are not part of it, and a segment [`Spool::ack`] or the disk limit
+    /// deletes stays readable through the open handle. Deleting a segment does not wait for the
+    /// snapshot: a caller that needs its records to outlive another crash holds acks until it has
+    /// read them.
+    ///
+    /// # Errors
+    /// Returns an I/O error if a segment cannot be opened.
+    pub fn snapshot(&self) -> io::Result<SpoolSnapshot> {
+        let mut segments = Vec::with_capacity(self.segments.len());
+        for seg in self.segments.iter().filter(|seg| seg.bytes > 0) {
+            segments.push((File::open(&seg.path)?, seg.bytes));
+        }
+        Ok(SpoolSnapshot {
+            segments,
+            next: 0,
+            current: None,
+            max_payload_bytes: self.config.max_payload_bytes,
+            records: self.record_count(),
+            max_sequence: self.segments.iter().map(|s| s.max_sequence).max(),
+        })
+    }
+
     /// Rewrite stored records in place. `f` sees each record and returns a replacement payload, or
     /// `None` to keep it. Sequence numbers and timestamps are kept. A segment with no replaced
     /// record is not touched. One with any is read whole, written whole to `seg-….log.rewrite`,
@@ -566,6 +590,70 @@ impl Spool {
     #[must_use]
     pub fn record_count(&self) -> u64 {
         self.segments.iter().map(|s| s.records).sum()
+    }
+}
+
+/// The records a spool held when [`Spool::snapshot`] was called, read one at a time from disk.
+#[derive(Debug)]
+pub struct SpoolSnapshot {
+    /// Each segment's file and the length it had when the snapshot was taken.
+    segments: Vec<(File, u64)>,
+    /// The segment `next_record` opens after `current`.
+    next: usize,
+    current: Option<BufReader<io::Take<File>>>,
+    max_payload_bytes: u32,
+    records: u64,
+    max_sequence: Option<u64>,
+}
+
+impl SpoolSnapshot {
+    /// The next record, or `None` once every record is read. A record that no longer decodes (the
+    /// file changed under the snapshot, or the disk misread it) ends its segment, as replay does.
+    ///
+    /// # Errors
+    /// Returns an I/O error if a segment cannot be read; the rest of that segment is skipped.
+    pub fn next_record(&mut self) -> io::Result<Option<Record>> {
+        loop {
+            let reader = match &mut self.current {
+                Some(reader) => reader,
+                None => {
+                    let Some((file, len)) = self.segments.get(self.next) else {
+                        return Ok(None);
+                    };
+                    self.next += 1;
+                    let mut file = file.try_clone()?;
+                    file.seek(io::SeekFrom::Start(0))?;
+                    self.current.insert(BufReader::new(file.take(*len)))
+                }
+            };
+            match record::read_record(reader, self.max_payload_bytes) {
+                Ok(Some(rec)) => return Ok(Some(rec)),
+                Ok(None) => self.current = None,
+                Err(RecordError::Io(error)) => {
+                    self.current = None;
+                    return Err(error);
+                }
+                Err(_) => self.current = None,
+            }
+        }
+    }
+
+    /// Start again from the first record.
+    pub fn rewind(&mut self) {
+        self.next = 0;
+        self.current = None;
+    }
+
+    /// How many records the spool held when the snapshot was taken.
+    #[must_use]
+    pub fn record_count(&self) -> u64 {
+        self.records
+    }
+
+    /// The highest sequence among them, if there are any.
+    #[must_use]
+    pub fn max_sequence(&self) -> Option<u64> {
+        self.max_sequence.filter(|_| self.records > 0)
     }
 }
 
@@ -916,6 +1004,47 @@ mod tests {
         assert_eq!(sequences(&reopened), (1..=13).collect::<Vec<_>>());
         assert_eq!(records[0].1, b"replaced-1".to_vec());
         assert_eq!(records[12].1, b"after".to_vec());
+    }
+
+    #[test]
+    fn a_snapshot_reads_what_was_stored_when_taken_even_after_its_segments_are_acked() {
+        let dir = tempfile::tempdir().expect("tmp");
+        // Tiny segments, so the ack below deletes segments the snapshot still reads.
+        let mut spool = Spool::open(config(dir.path().into(), 40, 1 << 30)).expect("open");
+        for i in 1..=6u64 {
+            spool.append(i, i as i64, b"xyz").expect("append");
+        }
+        let mut snapshot = spool.snapshot().expect("snapshot");
+        assert_eq!(snapshot.record_count(), 6);
+        assert_eq!(snapshot.max_sequence(), Some(6));
+        spool.append(7, 7, b"later").expect("append");
+        assert!(spool.ack(5).expect("ack") > 0, "segments were deleted");
+
+        let read_all = |snapshot: &mut SpoolSnapshot| {
+            let mut read = Vec::new();
+            while let Some(record) = snapshot.next_record().expect("read") {
+                read.push(record.sequence);
+            }
+            read
+        };
+        assert_eq!(read_all(&mut snapshot), (1..=6).collect::<Vec<_>>());
+        // Read part of it, then start again: every record comes back.
+        snapshot.rewind();
+        assert_eq!(
+            snapshot.next_record().expect("read").map(|r| r.sequence),
+            Some(1)
+        );
+        snapshot.rewind();
+        assert_eq!(read_all(&mut snapshot), (1..=6).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_snapshot_of_an_empty_spool_has_no_records() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let spool = Spool::open(config(dir.path().into(), 40, 1 << 30)).expect("open");
+        let mut snapshot = spool.snapshot().expect("snapshot");
+        assert_eq!(snapshot.max_sequence(), None);
+        assert!(snapshot.next_record().expect("read").is_none());
     }
 
     #[test]

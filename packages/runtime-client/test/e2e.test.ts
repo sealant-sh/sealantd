@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { Buffer } from "node:buffer";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
@@ -298,5 +298,68 @@ test("a forward connection to nothing rejects with the daemon's error", { timeou
     client.close();
     await waitExit(child);
     rmSync(socketPath, { force: true });
+  }
+});
+
+test("a restarted daemon sends what its earlier run spooled to the client that asks, once", async () => {
+  const spoolDir = mkdtempSync(join(tmpdir(), "sealantd-e2e-spool-"));
+  try {
+    // The earlier run: a process exits, and its events are spooled.
+    const first = await SealantClient.spawn({
+      binPath,
+      socketPath: uniqueSocket(),
+      workspace: tmpdir(),
+      spoolDir,
+    });
+    let earlierRuntime: string;
+    let exitedProcess: string;
+    try {
+      earlierRuntime = (await first.client.getCapabilities()).runtimeId;
+      const events = first.client.events();
+      exitedProcess = (await first.client.exec({ executable: "/bin/sh", args: ["-c", "true"] }))
+        .processId;
+      for await (const event of events) {
+        if (event.payload.case === "processExited" && event.processId === exitedProcess) break;
+      }
+      await first.client.shutdown(1000);
+    } finally {
+      first.client.close();
+      await waitExit(first.child);
+    }
+
+    const second = await SealantClient.spawn({
+      binPath,
+      socketPath: uniqueSocket(),
+      workspace: tmpdir(),
+      spoolDir,
+    });
+    try {
+      const caps = await second.client.getCapabilities();
+      assert.ok(caps.supports.includes("events.spool-replay.v1"));
+      assert.notEqual(caps.runtimeId, earlierRuntime);
+      const replayed: string[] = [];
+      const reading = (async () => {
+        for await (const event of second.client.events()) {
+          if (event.runtimeId !== earlierRuntime) continue;
+          if (event.payload.case === "processExited") replayed.push(event.processId ?? "");
+        }
+      })();
+      // The delivery task reads the spool as it starts: ask until it has.
+      let sent = 0;
+      for (let attempt = 0; attempt < 100 && sent === 0; attempt++) {
+        sent = await second.client.replaySpooledEvents();
+        if (sent === 0) await delay(20);
+      }
+      assert.ok(sent > 0, "the earlier run's events were sent");
+      assert.equal(await second.client.replaySpooledEvents(), 0, "and only once");
+      await second.client.shutdown(1000);
+      await reading;
+      assert.ok(replayed.includes(exitedProcess), "the earlier run's process exit arrived");
+    } finally {
+      second.client.close();
+      await waitExit(second.child);
+    }
+  } finally {
+    rmSync(spoolDir, { recursive: true, force: true });
   }
 });

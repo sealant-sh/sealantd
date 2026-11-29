@@ -520,6 +520,9 @@ message Command {
     Empty capture_replan = 32;
     DotfilesApplyArgs dotfiles_apply = 33;
     SyncClockArgs runtime_sync_clock = 34;
+    // `events.replaySpooled`: send this connection the events an earlier run of the daemon
+    // spooled and no client received (`events.spool-replay.v1`).
+    Empty events_replay_spooled = 35;
   }
 }
 
@@ -603,6 +606,9 @@ message ClockSynced {
   bool stepped = 1;
   int64 drift_ms = 2;
 }
+// `events.replaySpooled`: how many spooled events were sent on the connection, as ordinary
+// events, before this result.
+message SpooledEventsReplayed { uint64 events = 1; }
 message SessionOpened { string session_id = 1; string process_id = 2; int32 pid = 3; }
 
 message ProcessSummary {
@@ -834,6 +840,7 @@ message CommandResult {
     CaptureReplanned capture_replanned = 18;
     DotfilesApplied dotfiles_applied = 19;
     ClockSynced clock_synced = 20;
+    SpooledEventsReplayed spooled_events_replayed = 21;
   }
 }
 
@@ -877,6 +884,11 @@ message ControlResponse {
 
 // A reliable byte-conduit frame: raw bytes, a flow-control credit, or a close. Carried over the same
 // length-prefixed stream as requests/responses/events, addressed by channel_id.
+//
+// Credits are not used: the daemon never sends a window update and ignores one it receives. Flow
+// control is the connection's own: the daemon's bounded queues stop reading a channel's source
+// while the peer does not read, and stop reading the connection while a channel's sink is full.
+// The message stays so an older peer that sends one still decodes.
 message StreamWindowUpdate { uint64 credits = 1; }
 message StreamEnd { optional int32 exit_code = 1; optional int32 signal = 2; optional string error = 3; }
 message StreamFrame {
@@ -901,7 +913,21 @@ message ServerMessage {
     ControlResponse response = 1;
     EventEnvelope event = 2;
     StreamFrame stream = 3;
+    EventsLagged events_lagged = 4;
   }
+}
+
+// This connection fell behind the event stream and `missed` events were never sent on it
+// (`events.lagged.v1`). Not an event: it belongs to the connection, and takes no sequence.
+// The critical events among the missed ones that the daemon still held follow it, `resent` of
+// them, in their order; `resent_all_critical` says whether that was every missed critical event.
+// When it is false, a client that waits on one (a `process.exited`) asks for the state instead.
+message EventsLagged {
+  uint64 missed = 1;
+  // The sequence of the last event sent on this connection before the gap, if any was.
+  optional uint64 after_sequence = 2;
+  uint64 resent = 3;
+  bool resent_all_critical = 4;
 }
 
 // One variable addressed to one process only, its value masked in everything recorded of it

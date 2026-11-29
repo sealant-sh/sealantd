@@ -7,6 +7,7 @@ use crate::command::{Command, CommandResult};
 use crate::error::ControlError;
 use crate::event::EventEnvelope;
 use crate::ids::RequestId;
+use crate::ids::Sequence;
 use crate::stream::StreamFrame;
 
 /// A request from a control client to the daemon.
@@ -148,6 +149,46 @@ pub enum ServerMessage {
     Event(EventEnvelope),
     /// Outbound bytes/credits/close on a byte conduit (far end → gateway). Reuses [`StreamFrame`].
     Stream(StreamFrame),
+    /// This connection fell behind the event stream; see [`EventsLagged`].
+    EventsLagged(EventsLagged),
+}
+
+/// A connection fell behind the event stream and `missed` events were never sent on it. Not an
+/// event: it belongs to one connection and takes no sequence. The critical events among the
+/// missed ones that the daemon still held follow it, `resent` of them, in their order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsLagged {
+    /// Events never sent on this connection.
+    pub missed: u64,
+    /// The sequence of the last event sent on the connection before the gap, if any was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_sequence: Option<Sequence>,
+    /// Critical events among the missed ones that follow this notice.
+    pub resent: u64,
+    /// Whether those are every missed critical event. When false, a client waiting on one (a
+    /// `process.exited`) asks for the state instead.
+    pub resent_all_critical: bool,
+}
+
+/// What an event subscription yields: an event, or word that the subscriber missed some.
+// Nearly every delivery is an event: boxing it would allocate per event to shrink the rare notice.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, PartialEq, Debug)]
+pub enum EventDelivery {
+    /// The next event.
+    Event(EventEnvelope),
+    /// Events were missed here.
+    Lagged(EventsLagged),
+}
+
+impl From<EventDelivery> for ServerMessage {
+    fn from(delivery: EventDelivery) -> Self {
+        match delivery {
+            EventDelivery::Event(event) => Self::Event(event),
+            EventDelivery::Lagged(lagged) => Self::EventsLagged(lagged),
+        }
+    }
 }
 
 impl From<ControlResponse> for ServerMessage {

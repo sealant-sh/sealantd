@@ -167,14 +167,17 @@ test("channel.write muxes an outbound ClientMessage::Stream data frame", async (
   client.close();
 });
 
-test("an inbound WindowUpdate releases an awaitWindow waiter", async () => {
+test("an inbound WindowUpdate, as an older daemon may send, changes nothing on the channel", async () => {
   const conn = new MockConn();
   const client = SealantClient.fromStream(conn);
   const a = client.openChannel("chan-A");
 
-  const credits = a.awaitWindow();
   conn.inject(windowFrame("chan-A", 4096n));
-  assert.equal(await credits, 4096n);
+  conn.inject(dataFrame("chan-A", [1, 2]));
+  const iter = a[Symbol.asyncIterator]();
+  const first = await iter.next();
+  assert.deepEqual([...(first.value as Uint8Array)], [1, 2]);
+  assert.equal(a.isClosed, false);
 
   client.close();
 });

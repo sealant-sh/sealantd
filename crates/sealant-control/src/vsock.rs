@@ -336,8 +336,9 @@ mod tests {
         ) -> ControlResponse {
             ControlResponse::ok_with(request.request_id, CommandResult::Accepted)
         }
-        fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope> {
-            self.events.subscribe()
+        type Events = crate::BroadcastEvents;
+        fn subscribe_events(&self) -> Self::Events {
+            self.events.subscribe().into()
         }
         fn max_frame_bytes(&self) -> u32 {
             64 * 1024

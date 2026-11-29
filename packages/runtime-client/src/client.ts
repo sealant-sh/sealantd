@@ -21,6 +21,7 @@ import {
   type Capabilities,
   type ControlResponse,
   type EventEnvelope,
+  type EventsLagged,
   type ExecAccepted,
   type ForwardOpened,
   type HealthReport,
@@ -58,8 +59,74 @@ export { SealantError, type OpenForwardOptions, type TraceInput } from "./wire.j
 
 type Pending = {
   resolve: (response: ControlResponse) => void;
-  reject: (error: Error) => void;
+  reject: (error: unknown) => void;
 };
+
+/** One entry of the client's event queue: an event, or the place where events were lost. */
+type Queued =
+  | { kind: "event"; event: EventEnvelope }
+  | { kind: "gap"; error: EventsLaggedError };
+
+type EventWaiter = {
+  resolve: (result: IteratorResult<EventEnvelope>) => void;
+  reject: (error: EventsLaggedError) => void;
+};
+
+/** How many events {@link SealantClient.events} holds unread, by default. */
+export const DEFAULT_MAX_QUEUED_EVENTS = 8192;
+
+/** How long a request waits for its answer, by default: 10 minutes. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * Events were lost at this point of {@link SealantClient.events}, and a critical one (a
+ * `process.exited`, a state change) may be among them. Thrown by the iterator's `next()` once
+ * every event before the gap has been read; calling `events()` again reads on from after it. A
+ * caller waiting for one event asks for the state instead (`listProcesses`, `listSessions`).
+ */
+export class EventsLaggedError extends Error {
+  /** How many events were lost. */
+  readonly missed: bigint;
+  /** The sequence of the last event before the gap, when known. */
+  readonly afterSequence: bigint | undefined;
+  /**
+   * `daemon`: the connection fell behind sealantd's event stream and it could not re-send every
+   * critical event missed. `client`: the caller left more than `maxQueuedEvents` unread, and the
+   * client dropped the newest.
+   */
+  readonly source: "daemon" | "client";
+  constructor(source: "daemon" | "client", missed: bigint, afterSequence: bigint | undefined) {
+    super(
+      source === "daemon"
+        ? `fell behind sealantd's events: ${missed} missed, critical ones among them`
+        : `more than the queue holds went unread: ${missed} events dropped`,
+    );
+    this.name = "EventsLaggedError";
+    this.source = source;
+    this.missed = missed;
+    this.afterSequence = afterSequence;
+  }
+}
+
+/** A request got no answer within its timeout. sealantd may still carry it out. */
+export class RequestTimeoutError extends Error {
+  /** The command that was sent, e.g. `exec`. */
+  readonly command: string;
+  readonly timeoutMs: number;
+  constructor(command: string, timeoutMs: number) {
+    super(`${command} got no answer from sealantd within ${timeoutMs} ms`);
+    this.name = "RequestTimeoutError";
+    this.command = command;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+function checkTimeout(timeoutMs: number, name: string): number {
+  if (timeoutMs !== Infinity && !(Number.isSafeInteger(timeoutMs) && timeoutMs > 0)) {
+    throw new RangeError(`${name} must be a positive integer or Infinity, got ${timeoutMs}`);
+  }
+  return timeoutMs;
+}
 
 /** Options for {@link SealantClient.openSession} (a subset of the wire `OpenSessionArgs`). */
 export interface OpenSessionOptions {
@@ -131,12 +198,38 @@ export interface ClientOptions {
    * the request untraced. `@sealant/runtime-client/effect` has one for Effect callers.
    */
   traceContext?: () => TraceInput | undefined;
+  /**
+   * The most events {@link SealantClient.events} holds unread (default
+   * {@link DEFAULT_MAX_QUEUED_EVENTS}). The client reads the connection whether or not anyone
+   * iterates the events, so past this it drops the newest and the iterator throws
+   * {@link EventsLaggedError} where they were dropped.
+   */
+  maxQueuedEvents?: number;
+  /**
+   * How long each request waits for its answer before it rejects with {@link RequestTimeoutError}
+   * (default {@link DEFAULT_REQUEST_TIMEOUT_MS}; `Infinity` waits for as long as the connection
+   * lives). {@link RequestOptions.timeoutMs} sets it for one request.
+   */
+  requestTimeoutMs?: number;
+  /**
+   * Called for each notice that this connection fell behind sealantd's event stream, including
+   * the ones after which sealantd re-sent every critical event missed (which
+   * {@link SealantClient.events} reads on past).
+   */
+  onEventsLagged?: (lagged: EventsLagged) => void;
 }
 
 /** Options for {@link SealantClient.request}. */
 export interface RequestOptions {
   /** This request's trace context, in place of the client's {@link ClientOptions.traceContext}. */
   trace?: TraceInput;
+  /** This request's timeout, in place of the client's {@link ClientOptions.requestTimeoutMs}. */
+  timeoutMs?: number;
+  /**
+   * Stop waiting for the answer when this aborts: the request rejects with the signal's reason.
+   * One already aborted is not sent. sealantd may still carry out one already sent.
+   */
+  signal?: AbortSignal;
 }
 
 /** The capability a daemon names when it honours `secretEnv` on exec and both session shapes. */
@@ -149,8 +242,15 @@ export class SealantClient {
   #pending: Map<string, Pending> = new Map();
   #counter = 0;
   #closed = false;
-  #eventQueue: EventEnvelope[] = [];
-  #eventWaiters: Array<(result: IteratorResult<EventEnvelope>) => void> = [];
+  /** Unread events, and where some were lost. Holds at most `#maxQueuedEvents` events. */
+  #eventQueue: Queued[] = [];
+  #queuedEvents = 0;
+  #eventWaiters: EventWaiter[] = [];
+  #maxQueuedEvents: number;
+  #requestTimeoutMs: number;
+  #onEventsLagged: ((lagged: EventsLagged) => void) | undefined;
+  /** The sequence of the last event read off the connection. */
+  #lastSequence: bigint | undefined;
   /** Demux table: channel_id → open `Channel`. Inbound `ServerMessage::Stream` frames route here. */
   #channels: Map<string, Channel> = new Map();
   /**
@@ -168,13 +268,20 @@ export class SealantClient {
   constructor(stream: Duplex, options: ClientOptions = {}) {
     this.#stream = stream;
     this.#traceContext = options.traceContext;
+    const maxQueued = options.maxQueuedEvents ?? DEFAULT_MAX_QUEUED_EVENTS;
+    if (!(Number.isSafeInteger(maxQueued) && maxQueued > 0)) {
+      throw new RangeError(`maxQueuedEvents must be a positive integer, got ${maxQueued}`);
+    }
+    this.#maxQueuedEvents = maxQueued;
+    this.#requestTimeoutMs = checkTimeout(
+      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      "requestTimeoutMs",
+    );
+    this.#onEventsLagged = options.onEventsLagged;
     this.#drain = new Drain(stream);
     // The transport every Channel uses to mux outbound frames back over this one connection.
     this.#transport = {
       sendData: (channelId, data) => this.#sendStream(channelId, { case: "data", value: data }),
-      sendWindowUpdate: (channelId, credits) => {
-        this.#sendStream(channelId, { case: "windowUpdate", value: { credits } });
-      },
       sendEnd: (channelId, end) => {
         this.#sendStream(channelId, { case: "end", value: end ?? {} });
       },
@@ -244,6 +351,9 @@ export class SealantClient {
       return {
         client: await SealantClient.connect(options.socketPath, {
           traceContext: options.traceContext,
+          maxQueuedEvents: options.maxQueuedEvents,
+          requestTimeoutMs: options.requestTimeoutMs,
+          onEventsLagged: options.onEventsLagged,
         }),
         child,
       };
@@ -253,11 +363,23 @@ export class SealantClient {
     }
   }
 
-  /** Send a command oneof case and await its single (typed) response. */
+  /**
+   * Send a command oneof case and await its single (typed) response. Rejects with
+   * {@link RequestTimeoutError} when no answer comes within the timeout, and with the signal's
+   * reason when {@link RequestOptions.signal} aborts first.
+   */
   request(command: CommandInit, options: RequestOptions = {}): Promise<ControlResponse> {
     if (this.#closed) {
       return Promise.reject(new Error("client is closed"));
     }
+    let timeoutMs: number;
+    try {
+      timeoutMs = checkTimeout(options.timeoutMs ?? this.#requestTimeoutMs, "timeoutMs");
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const { signal } = options;
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const requestId = `req_client_${++this.#counter}`;
     // Read now, while the caller's context is the current one: a secret-env request sends later.
     const trace = wireTrace(options.trace ?? this.#currentTrace());
@@ -266,15 +388,23 @@ export class SealantClient {
     const sent = create(CommandSchema, { command }).command;
     const secret =
       (sent.case === "exec" || sent.case === "openSession") && sent.value.secretEnv.length > 0;
-    if (!secret) return this.#send(requestId, frame);
+    const name = String(sent.case);
+    if (!secret) return this.#send(requestId, frame, name, timeoutMs, signal);
     // A daemon without the capability would drop `secretEnv` and start the process without it.
-    return this.getCapabilities().then(({ supports }) => {
-      if (!supports.includes(SECRET_ENV_CAPABILITY)) {
-        throw new Error(`the daemon does not support ${SECRET_ENV_CAPABILITY}: secretEnv not sent`);
-      }
-      if (this.#closed) throw new Error("client is closed");
-      return this.#send(requestId, frame);
-    });
+    const started = Date.now();
+    return this.request({ case: "runtimeGetCapabilities", value: {} }, { timeoutMs, signal })
+      .then((response) => {
+        const { supports } = resultValue(okResult(response), "capabilities") as Capabilities;
+        if (!supports.includes(SECRET_ENV_CAPABILITY)) {
+          throw new Error(`the daemon does not support ${SECRET_ENV_CAPABILITY}: secretEnv not sent`);
+        }
+        if (this.#closed) throw new Error("client is closed");
+        if (signal?.aborted) throw signal.reason;
+        // One timeout covers both requests.
+        const left = timeoutMs === Infinity ? Infinity : timeoutMs - (Date.now() - started);
+        if (left <= 0) throw new RequestTimeoutError(name, timeoutMs);
+        return this.#send(requestId, frame, name, left === Infinity ? left : Math.ceil(left), signal);
+      });
   }
 
   #currentTrace(): TraceInput | undefined {
@@ -285,14 +415,38 @@ export class SealantClient {
     }
   }
 
-  #send(requestId: string, frame: Uint8Array): Promise<ControlResponse> {
+  #send(
+    requestId: string,
+    frame: Uint8Array,
+    command: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<ControlResponse> {
     return new Promise((resolve, reject) => {
-      this.#pending.set(requestId, { resolve, reject });
+      let timer: NodeJS.Timeout | undefined;
+      const onAbort = () => fail(signal?.reason);
+      // Settles once: an answer, a write error, the timeout, the abort or the close.
+      const settle = () => {
+        if (!this.#pending.delete(requestId)) return false;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        return true;
+      };
+      const fail = (error: unknown) => {
+        if (settle()) reject(error);
+      };
+      this.#pending.set(requestId, {
+        resolve: (response) => {
+          if (settle()) resolve(response);
+        },
+        reject: fail,
+      });
+      if (timeoutMs !== Infinity) {
+        timer = setTimeout(() => fail(new RequestTimeoutError(command, timeoutMs)), timeoutMs);
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.#stream.write(frame, (error) => {
-        if (error) {
-          this.#pending.delete(requestId);
-          reject(error);
-        }
+        if (error) fail(error);
       });
     });
   }
@@ -419,7 +573,7 @@ export class SealantClient {
   //
   // Each opener sends its command, reads the daemon-allocated channel_id out of the typed result, and
   // returns an open {@link Channel} already wired into the demux table — an async-iterable of that
-  // channel's inbound bytes plus `write`/`windowUpdate`/`end` for outbound bytes.
+  // channel's inbound bytes plus `write`/`end` for outbound bytes.
 
   // ===================== interactive sessions =====================
 
@@ -611,7 +765,31 @@ export class SealantClient {
     return { result, channel: this.openChannel(result.channelId) };
   }
 
-  /** Async iterator over telemetry events (typed `EventEnvelope`; `payload` is a discriminated union). */
+  /**
+   * Send this connection the events an earlier run of sealantd spooled and no client received,
+   * and resolve with how many were sent. They arrive through {@link SealantClient.events}, each
+   * before this resolves, and carry the earlier run's `runtimeId`. sealantd sends them once, to
+   * the first connection that asks: later calls, and calls on other connections, get 0. A
+   * connection that closes before they are all sent hands them back for the next ask, so a
+   * consumer may see some twice (events are unique by `eventId`). Iterate the events while this
+   * runs: the backlog can be larger than {@link ClientOptions.maxQueuedEvents}.
+   *
+   * Needs a daemon whose capabilities name `events.spool-replay.v1`; an older one rejects it.
+   */
+  async replaySpooledEvents(options: RequestOptions = {}): Promise<number> {
+    const result = resultValue(
+      okResult(await this.request({ case: "eventsReplaySpooled", value: {} }, options)),
+      "spooledEventsReplayed",
+    ) as { events: bigint };
+    return Number(result.events);
+  }
+
+  /**
+   * Async iterator over telemetry events (typed `EventEnvelope`; `payload` is a discriminated
+   * union). Where events were lost and a critical one may be among them, `next()` throws
+   * {@link EventsLaggedError} once every event before the loss is read; calling `events()` again
+   * reads on from after it. Iterators share one queue: each event goes to one of them.
+   */
   events(): AsyncIterableIterator<EventEnvelope> {
     const self = this;
     return {
@@ -620,13 +798,15 @@ export class SealantClient {
       },
       next(): Promise<IteratorResult<EventEnvelope>> {
         const queued = self.#eventQueue.shift();
-        if (queued !== undefined) {
-          return Promise.resolve({ value: queued, done: false });
+        if (queued?.kind === "event") {
+          self.#queuedEvents -= 1;
+          return Promise.resolve({ value: queued.event, done: false });
         }
+        if (queued?.kind === "gap") return Promise.reject(queued.error);
         if (self.#closed) {
           return Promise.resolve({ value: undefined, done: true });
         }
-        return new Promise((resolve) => self.#eventWaiters.push(resolve));
+        return new Promise((resolve, reject) => self.#eventWaiters.push({ resolve, reject }));
       },
       return(): Promise<IteratorResult<EventEnvelope>> {
         return Promise.resolve({ value: undefined, done: true });
@@ -650,15 +830,14 @@ export class SealantClient {
     for (const message of messages) {
       if (message.message.case === "response") {
         const response = message.message.value;
-        const pending = this.#pending.get(response.requestId);
-        if (pending) {
-          this.#pending.delete(response.requestId);
-          pending.resolve(response);
-        }
+        // Resolving removes it, and clears its timeout and abort listener.
+        this.#pending.get(response.requestId)?.resolve(response);
       } else if (message.message.case === "event") {
         this.#emitEvent(message.message.value);
       } else if (message.message.case === "stream") {
         this.#routeStream(message.message.value);
+      } else if (message.message.case === "eventsLagged") {
+        this.#onLagged(message.message.value);
       }
     }
   }
@@ -687,9 +866,6 @@ export class SealantClient {
       case "data":
         channel.pushData(frame.payload.value);
         break;
-      case "windowUpdate":
-        channel.pushWindowUpdate(frame.payload.value);
-        break;
       case "end":
         channel.pushEnd(frame.payload.value);
         break;
@@ -699,19 +875,58 @@ export class SealantClient {
   }
 
   #emitEvent(event: EventEnvelope): void {
+    const before = this.#lastSequence;
+    this.#lastSequence = event.sequence;
     const waiter = this.#eventWaiters.shift();
     if (waiter) {
-      waiter({ value: event, done: false });
+      waiter.resolve({ value: event, done: false });
+    } else if (this.#queuedEvents < this.#maxQueuedEvents) {
+      this.#eventQueue.push({ kind: "event", event });
+      this.#queuedEvents += 1;
     } else {
-      this.#eventQueue.push(event);
+      this.#gap("client", 1n, before);
     }
+  }
+
+  /** sealantd says this connection fell behind its events. */
+  #onLagged(lagged: EventsLagged): void {
+    try {
+      this.#onEventsLagged?.(lagged);
+    } catch {
+      // A throwing hook must not stop the connection.
+    }
+    // sealantd re-sends the missed critical events after the notice: nothing anyone waits on is
+    // lost, and a sequence gap still shows what was.
+    if (lagged.resentAllCritical) return;
+    this.#gap("daemon", lagged.missed, lagged.afterSequence ?? this.#lastSequence);
+  }
+
+  /** Record lost events at the end of the queue, merged into a gap already there. */
+  #gap(source: "daemon" | "client", missed: bigint, afterSequence: bigint | undefined): void {
+    const last = this.#eventQueue.at(-1);
+    const error =
+      last?.kind === "gap"
+        ? new EventsLaggedError(
+            last.error.source === "daemon" ? "daemon" : source,
+            last.error.missed + missed,
+            last.error.afterSequence,
+          )
+        : new EventsLaggedError(source, missed, afterSequence);
+    const waiter = this.#eventWaiters.shift();
+    if (waiter) {
+      // The queue is empty when anyone waits: the gap is the next thing to read.
+      waiter.reject(error);
+      return;
+    }
+    if (last?.kind === "gap") this.#eventQueue[this.#eventQueue.length - 1] = { kind: "gap", error };
+    else this.#eventQueue.push({ kind: "gap", error });
   }
 
   #onClose(): void {
     this.#closed = true;
     this.#drain.fail(new Error("connection closed"));
     for (const waiter of this.#eventWaiters.splice(0)) {
-      waiter({ value: undefined, done: true });
+      waiter.resolve({ value: undefined, done: true });
     }
     for (const pending of this.#pending.values()) {
       pending.reject(new Error("connection closed"));

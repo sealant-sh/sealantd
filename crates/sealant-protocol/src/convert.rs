@@ -14,14 +14,14 @@ use crate::{
     CapturePolicy, CaptureReplanned, CaptureStaged, CaptureStatusReport, ClientMessage,
     ClockSynced, Command, CommandResult, Confidence, ControlError, ControlErrorCode,
     ControlRequest, ControlResponse, DotfilesApplied, DotfilesApplyArgs, DotfilesRepository,
-    Encoding, EnvVar, EventEnvelope, EventPayload, ExecAccepted, ExecArgs, ExecutionStartArgs,
-    ExitReason, Feature, FeatureMatrix, FeatureState, ForwardOpened, ForwardProtocol, HealthReport,
-    IoChunk, LeaseEpochReport, Limits, NetworkMode, OpenForwardArgs, OpenSessionArgs, OpenSftpArgs,
-    ProcessAttached, ProcessExited, ProcessList, ProcessStarted, ProcessState, ProcessSummary,
-    ResponseOutcome, RuntimeHeartbeat, RuntimeMetrics, RuntimeState, RuntimeStateChanged,
-    SecretEnvVar, ServerMessage, SessionList, SessionOpened, SessionSummary, SftpOpened,
-    ShutdownAccepted, Signal, StreamAttached, StreamEnd, StreamFrame, StreamKind, StreamPayload,
-    TelemetryDropped, TraceContext, TransformMeta,
+    Encoding, EnvVar, EventEnvelope, EventPayload, EventsLagged, ExecAccepted, ExecArgs,
+    ExecutionStartArgs, ExitReason, Feature, FeatureMatrix, FeatureState, ForwardOpened,
+    ForwardProtocol, HealthReport, IoChunk, LeaseEpochReport, Limits, NetworkMode, OpenForwardArgs,
+    OpenSessionArgs, OpenSftpArgs, ProcessAttached, ProcessExited, ProcessList, ProcessStarted,
+    ProcessState, ProcessSummary, ResponseOutcome, RuntimeHeartbeat, RuntimeMetrics, RuntimeState,
+    RuntimeStateChanged, SecretEnvVar, ServerMessage, SessionList, SessionOpened, SessionSummary,
+    SftpOpened, ShutdownAccepted, Signal, SpooledEventsReplayed, StreamAttached, StreamEnd,
+    StreamFrame, StreamKind, StreamPayload, TelemetryDropped, TraceContext, TransformMeta,
 };
 use crate::{
     FileChange, FileChangeKind, FileDiffAvailable, FileEntry, FileSnapshotCompleted, FileType,
@@ -1096,6 +1096,7 @@ impl From<Command> for wire::command::Command {
             Command::RuntimeSyncClock { unix_epoch_ns } => {
                 W::RuntimeSyncClock(wire::SyncClockArgs { unix_epoch_ns })
             }
+            Command::EventsReplaySpooled => W::EventsReplaySpooled(wire::Empty {}),
             Command::AttachSession(a) => W::AttachSession(a.into()),
             Command::DetachSession { channel_id } => W::DetachSession(wire::DetachSessionArgs {
                 channel_id: channel_id.into_inner(),
@@ -1202,6 +1203,7 @@ impl TryFrom<wire::command::Command> for Command {
             W::RuntimeSyncClock(a) => Command::RuntimeSyncClock {
                 unix_epoch_ns: a.unix_epoch_ns,
             },
+            W::EventsReplaySpooled(_) => Command::EventsReplaySpooled,
             W::AttachSession(a) => Command::AttachSession(a.try_into()?),
             W::DetachSession(a) => Command::DetachSession {
                 channel_id: ChannelId::new(a.channel_id),
@@ -1579,6 +1581,9 @@ impl From<CommandResult> for wire::command_result::Result {
                 stepped: c.stepped,
                 drift_ms: c.drift_ms,
             }),
+            CommandResult::SpooledEventsReplayed(r) => {
+                W::SpooledEventsReplayed(wire::SpooledEventsReplayed { events: r.events })
+            }
             CommandResult::Accepted => W::Accepted(wire::Empty {}),
         }
     }
@@ -1736,6 +1741,9 @@ impl TryFrom<wire::command_result::Result> for CommandResult {
                 stepped: c.stepped,
                 drift_ms: c.drift_ms,
             }),
+            W::SpooledEventsReplayed(r) => {
+                CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events: r.events })
+            }
             W::Accepted(_) => CommandResult::Accepted,
         })
     }
@@ -1942,6 +1950,12 @@ impl From<ServerMessage> for wire::ServerMessage {
             ServerMessage::Response(r) => W::Response(r.into()),
             ServerMessage::Event(e) => W::Event(e.into()),
             ServerMessage::Stream(f) => W::Stream(stream_frame_to_wire(f)),
+            ServerMessage::EventsLagged(l) => W::EventsLagged(wire::EventsLagged {
+                missed: l.missed,
+                after_sequence: l.after_sequence.map(|s| s.0),
+                resent: l.resent,
+                resent_all_critical: l.resent_all_critical,
+            }),
         };
         Self {
             message: Some(message),
@@ -1959,6 +1973,12 @@ impl TryFrom<wire::ServerMessage> for ServerMessage {
             W::Response(r) => Ok(ServerMessage::Response(r.try_into()?)),
             W::Event(e) => Ok(ServerMessage::Event(e.try_into()?)),
             W::Stream(f) => Ok(ServerMessage::Stream(stream_frame_from_wire(f)?)),
+            W::EventsLagged(l) => Ok(ServerMessage::EventsLagged(EventsLagged {
+                missed: l.missed,
+                after_sequence: l.after_sequence.map(Sequence),
+                resent: l.resent,
+                resent_all_critical: l.resent_all_critical,
+            })),
         }
     }
 }
@@ -2265,6 +2285,35 @@ mod tests {
         ));
         let bytes = encode_server(&msg);
         assert_eq!(decode_server(&bytes).expect("decode"), msg);
+    }
+
+    #[test]
+    fn a_lag_notice_and_the_spooled_replay_round_trip() {
+        for after_sequence in [None, Some(Sequence(0)), Some(Sequence(41))] {
+            let msg = ServerMessage::EventsLagged(EventsLagged {
+                missed: 300,
+                after_sequence,
+                resent: 2,
+                resent_all_critical: after_sequence.is_some(),
+            });
+            assert_eq!(decode_server(&encode_server(&msg)).expect("decode"), msg);
+        }
+        let request = ClientMessage::Request(ControlRequest::new(
+            RequestId::new("req_replay"),
+            Command::EventsReplaySpooled,
+        ));
+        assert_eq!(
+            decode_client(&encode_client(&request)).expect("decode"),
+            request
+        );
+        let reply = ServerMessage::Response(ControlResponse::ok_with(
+            RequestId::new("req_replay"),
+            CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events: 12 }),
+        ));
+        assert_eq!(
+            decode_server(&encode_server(&reply)).expect("decode"),
+            reply
+        );
     }
 
     #[test]

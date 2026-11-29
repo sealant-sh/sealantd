@@ -6,7 +6,7 @@
 // back out as `ClientMessage::Stream` frames. This is the substrate the gateway builds SSH channels
 // (session attach, direct-tcpip forwards, SFTP subsystem) on top of.
 
-import type { StreamEnd, StreamWindowUpdate } from "@sealant/runtime-protocol";
+import type { StreamEnd } from "@sealant/runtime-protocol";
 
 /** How a `Channel` writes a frame back to the daemon over the shared connection. The client wires
  * this to its framed-socket writer; the channel never touches the socket directly. */
@@ -18,8 +18,6 @@ export interface ChannelTransport {
   drained(): Promise<void>;
   /** The bytes queued in a channel's inbound buffer changed by `delta`. */
   inboundQueued(delta: number): void;
-  /** Send a `StreamFrame::WindowUpdate` (flow-control credits) for this channel. */
-  sendWindowUpdate(channelId: string, credits: bigint): void;
   /** Send a `StreamFrame::End` for this channel (half-close from the client side). */
   sendEnd(channelId: string, end?: StreamEnd): void;
   /** Detach this channel from the client's demux table once it is fully closed. */
@@ -36,10 +34,15 @@ export type ChannelClose =
 
 /**
  * One demultiplexed byte channel. It is an async-iterable of inbound `Uint8Array` chunks (the bytes
- * the daemon wrote on this `channelId`) and exposes `write`/`windowUpdate`/`end` for outbound bytes.
+ * the daemon wrote on this `channelId`) and exposes `write`/`end` for outbound bytes.
  *
  * Inbound chunks queue until consumed, and a forward connection counts them against its high-water
  * mark; `closed` resolves with the close cause.
+ *
+ * Flow control is the connection's, not credits: `write` returns `false` once the connection's
+ * outbound buffer is full ({@link Channel.drained} says when to go on), and the daemon stops
+ * reading a channel's source while the connection is not read. The daemon neither sends nor
+ * honours window updates.
  */
 export class Channel implements AsyncIterable<Uint8Array> {
   /** The daemon-assigned channel id this conduit is bound to. */
@@ -48,8 +51,7 @@ export class Channel implements AsyncIterable<Uint8Array> {
   #transport: ChannelTransport;
   #inbound: Uint8Array[] = [];
   #waiters: Array<(result: IteratorResult<Uint8Array>) => void> = [];
-  #windowWaiters: Array<(credits: bigint) => void> = [];
-  /** Outbound half-closed: we have sent our `StreamEnd`; `write`/`windowUpdate` are now rejected.
+  /** Outbound half-closed: we have sent our `StreamEnd`; `write` is now rejected.
    * Inbound delivery is unaffected — this is the SSH-style half-close. */
   #outboundClosed = false;
   /** Fully closed: both halves are done. Inbound iterator completes and `closed` resolves. */
@@ -100,12 +102,6 @@ export class Channel implements AsyncIterable<Uint8Array> {
     }
   }
 
-  /** Route an inbound `StreamFrame::WindowUpdate`: release outbound writers waiting on credits. */
-  pushWindowUpdate(update: StreamWindowUpdate): void {
-    if (this.#closed) return;
-    for (const w of this.#windowWaiters.splice(0)) w(update.credits);
-  }
-
   /** Route an inbound `StreamFrame::End`: drain queued bytes, then close the iterator. */
   pushEnd(end: StreamEnd): void {
     this.#finish({ kind: "remote", end });
@@ -134,22 +130,9 @@ export class Channel implements AsyncIterable<Uint8Array> {
     return this.#transport.drained();
   }
 
-  /** Grant the daemon `credits` more bytes of send window (`StreamFrame::WindowUpdate`). Throws once
-   * the outbound half is closed. (Credits flow with outbound frames; once we have half-closed we no
-   * longer issue them.) */
-  windowUpdate(credits: bigint): void {
-    if (this.#outboundClosed) throw new Error(`channel ${this.channelId} outbound is closed`);
-    this.#transport.sendWindowUpdate(this.channelId, credits);
-  }
-
-  /** Await the next inbound `WindowUpdate`'s credit count (for outbound flow control). */
-  awaitWindow(): Promise<bigint> {
-    return new Promise((resolve) => this.#windowWaiters.push(resolve));
-  }
-
   /**
    * Half-close the outbound direction: send a `StreamFrame::End` to the daemon (our EOF) and reject
-   * further `write`/`windowUpdate`. Crucially this does NOT tear down inbound — the channel keeps
+   * further `write`. Crucially this does NOT tear down inbound — the channel keeps
    * delivering the daemon's output and stays open until the remote `StreamEnd` arrives (which then
    * resolves `closed` as `remote`). This is the SSH semantics `ssh host cmd` relies on: stdin can
    * hit EOF immediately while stdout/stderr and the exit status are still in flight.
@@ -216,7 +199,6 @@ export class Channel implements AsyncIterable<Uint8Array> {
     for (const waiter of this.#waiters.splice(0)) {
       waiter({ value: undefined, done: true });
     }
-    for (const w of this.#windowWaiters.splice(0)) w(0n);
     this.#transport.release(this.channelId);
     this.#resolveClosed(cause);
   }

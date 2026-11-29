@@ -8,7 +8,6 @@
 //! runtime's admission state.
 
 use sealant_protocol::{CaptureFlushKind, Command, ControlError, ControlErrorCode, ControlRequest};
-use tokio::sync::broadcast;
 
 use crate::service::{ConnHandle, ControlService};
 
@@ -90,7 +89,9 @@ impl<S: ControlService> ControlService for ScopedService<S> {
         self.inner.handle_on_connection(request, conn).await
     }
 
-    fn subscribe_events(&self) -> broadcast::Receiver<sealant_protocol::EventEnvelope> {
+    type Events = S::Events;
+
+    fn subscribe_events(&self) -> S::Events {
         self.inner.subscribe_events()
     }
 

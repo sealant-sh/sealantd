@@ -256,6 +256,16 @@ async fn main() -> ExitCode {
                     // by the gateway, not sealantctl. Surface a debug line and keep reading.
                     println!("{}", serde_json::to_string(&frame).unwrap_or_default());
                 }
+                // The connection fell behind the events. An exit it waits for that was missed and
+                // not re-sent will not come: say so and stop.
+                Ok(ServerMessage::EventsLagged(lagged)) => {
+                    println!("{}", serde_json::to_string(&lagged).unwrap_or_default());
+                    if wait_exit && !lagged.resent_all_critical {
+                        eprintln!("sealantctl: fell behind the events; the exit may be missed");
+                        exit = ExitCode::FAILURE;
+                        break;
+                    }
+                }
                 Err(error) => eprintln!("sealantctl: decode error: {error}"),
             },
             Ok(None) => break,

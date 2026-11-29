@@ -4,7 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use sealant_protocol::{
-    ChannelId, ControlRequest, ControlResponse, EventEnvelope, ServerMessage, StreamPayload,
+    ChannelId, ControlRequest, ControlResponse, EventDelivery, EventEnvelope, EventsLagged,
+    Sequence, ServerMessage, StreamPayload,
 };
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -101,6 +102,50 @@ impl ConnHandle {
     }
 }
 
+/// One connection's subscription to the runtime's events: each event in order, and a
+/// [`EventDelivery::Lagged`] notice where the connection fell behind and missed some.
+pub trait EventSubscription: Send + 'static {
+    /// The next delivery, or `None` once the event stream has ended.
+    fn recv(&mut self) -> impl Future<Output = Option<EventDelivery>> + Send;
+}
+
+/// A plain broadcast receiver as an [`EventSubscription`]: it says where it lagged and by how
+/// much, and re-sends nothing.
+#[derive(Debug)]
+pub struct BroadcastEvents {
+    rx: broadcast::Receiver<EventEnvelope>,
+    last_sequence: Option<Sequence>,
+}
+
+impl From<broadcast::Receiver<EventEnvelope>> for BroadcastEvents {
+    fn from(rx: broadcast::Receiver<EventEnvelope>) -> Self {
+        Self {
+            rx,
+            last_sequence: None,
+        }
+    }
+}
+
+impl EventSubscription for BroadcastEvents {
+    async fn recv(&mut self) -> Option<EventDelivery> {
+        match self.rx.recv().await {
+            Ok(env) => {
+                self.last_sequence = Some(env.sequence);
+                Some(EventDelivery::Event(env))
+            }
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                Some(EventDelivery::Lagged(EventsLagged {
+                    missed,
+                    after_sequence: self.last_sequence,
+                    resent: 0,
+                    resent_all_critical: false,
+                }))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}
+
 /// A handler the control server dispatches to. Implemented by the runtime composition root.
 ///
 /// `handle_on_connection` returns exactly one response per request (the acknowledgement contract,
@@ -116,8 +161,11 @@ pub trait ControlService: Send + Sync + 'static {
         conn: &ConnHandle,
     ) -> impl Future<Output = ControlResponse> + Send;
 
-    /// Subscribe to the runtime's telemetry event stream. Each connection gets its own receiver.
-    fn subscribe_events(&self) -> broadcast::Receiver<EventEnvelope>;
+    /// What [`Self::subscribe_events`] returns.
+    type Events: EventSubscription;
+
+    /// Subscribe to the runtime's telemetry event stream. Each connection gets its own.
+    fn subscribe_events(&self) -> Self::Events;
 
     /// The configured maximum control-frame size.
     fn max_frame_bytes(&self) -> u32;
