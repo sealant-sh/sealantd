@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
 use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -19,6 +19,7 @@ use sealant_protocol::{
     CaptureMethod, Confidence, EventPayload, ExecutionId, FileChange, FileChangeKind,
     FileWatchOverflow,
 };
+use sealant_runtime_core::lossy::{LossyReceiver, Received, lossy_channel};
 use sealant_telemetry::{Correlation, EventBus};
 
 use crate::diff::diff;
@@ -47,6 +48,10 @@ impl Drop for WatcherHandle {
             .take();
     }
 }
+
+/// How many backend events wait for the worker at most. Past it the backend's callback drops
+/// them rather than block the backend thread, and the worker rescans once it has caught up.
+pub(crate) const EVENT_QUEUE_BOUND: usize = 8192;
 
 /// The execution an event belongs to, read when the backend delivered it: the worker can publish
 /// it later, after a short-lived exec has already ended.
@@ -236,6 +241,35 @@ fn adopt_new_dir(
     }
 }
 
+/// Events were lost (the kernel's queue overflowed, or the worker's did): report it, reconcile
+/// via a fresh snapshot diff, and re-register watches for directories whose create events were
+/// lost.
+fn rescan(
+    ctx: &WatchContext,
+    watcher_slot: &Mutex<Option<RecommendedWatcher>>,
+    state: &mut WorkerState,
+    stamp: &Stamp,
+) {
+    publish(
+        ctx,
+        stamp,
+        EventPayload::FileWatchOverflow(FileWatchOverflow {
+            root: ctx.root.display().to_string(),
+        }),
+    );
+    let fresh = snapshot(&ctx.root, &ctx.snapshot_config);
+    for c in diff(&state.current, &fresh) {
+        publish(ctx, stamp, EventPayload::FileChange(c));
+    }
+    state.current = fresh;
+    watch_tree(
+        watcher_slot,
+        &mut state.watched,
+        &ctx.root,
+        &ctx.snapshot_config,
+    );
+}
+
 fn handle_event(
     ctx: &WatchContext,
     watcher_slot: &Mutex<Option<RecommendedWatcher>>,
@@ -246,24 +280,7 @@ fn handle_event(
     // Overflow / lost events: report it, reconcile via a fresh snapshot diff, and re-register
     // watches for any directories whose create events were lost.
     if event.need_rescan() {
-        publish(
-            ctx,
-            stamp,
-            EventPayload::FileWatchOverflow(FileWatchOverflow {
-                root: ctx.root.display().to_string(),
-            }),
-        );
-        let fresh = snapshot(&ctx.root, &ctx.snapshot_config);
-        for c in diff(&state.current, &fresh) {
-            publish(ctx, stamp, EventPayload::FileChange(c));
-        }
-        state.current = fresh;
-        watch_tree(
-            watcher_slot,
-            &mut state.watched,
-            &ctx.root,
-            &ctx.snapshot_config,
-        );
+        rescan(ctx, watcher_slot, state, stamp);
         return;
     }
 
@@ -351,6 +368,28 @@ fn handle_event(
     }
 }
 
+/// The worker's loop: handle each event as it comes, and rescan where some were dropped. Returns
+/// once the backend is gone.
+fn run_worker(
+    ctx: &WatchContext,
+    watcher_slot: &Mutex<Option<RecommendedWatcher>>,
+    state: &mut WorkerState,
+    rx: &LossyReceiver<(notify::Event, Stamp)>,
+) {
+    while let Ok(received) = rx.recv() {
+        match received {
+            Received::Item((event, stamp)) => {
+                handle_event(ctx, watcher_slot, state, event, &stamp);
+            }
+            Received::Lagged { dropped } => {
+                tracing::warn!(dropped, "filesystem events were dropped; rescanning");
+                let stamp = ctx.execution.attribution();
+                rescan(ctx, watcher_slot, state, &stamp);
+            }
+        }
+    }
+}
+
 /// Build and start the pruned per-directory watcher. The returned handle must be kept alive to
 /// keep watching.
 ///
@@ -364,14 +403,14 @@ pub(crate) fn build_watcher(
     let root = ctx.root.clone();
     let ctx = Arc::new(ctx);
     let watcher_slot: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
-    let (tx, rx) = mpsc::channel::<(notify::Event, Stamp)>();
+    // Bounded: the callback never blocks the backend thread, so a burst while the worker is busy
+    // (hashing, or publishing into a full bus) drops events, and the worker rescans for them.
+    let (tx, rx) = lossy_channel::<(notify::Event, Stamp)>(EVENT_QUEUE_BOUND, "filesystem watch");
 
     let execution = ctx.execution.clone();
     let mut watcher =
         notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-            Ok(event) => {
-                let _ = tx.send((event, execution.attribution()));
-            }
+            Ok(event) => tx.offer((event, execution.attribution())),
             Err(error) => tracing::warn!(%error, "filesystem watcher error"),
         })?;
 
@@ -398,9 +437,7 @@ pub(crate) fn build_watcher(
                 current: baseline,
                 watched,
             };
-            while let Ok((event, stamp)) = rx.recv() {
-                handle_event(&ctx, &worker_slot, &mut state, event, &stamp);
-            }
+            run_worker(&ctx, &worker_slot, &mut state, &rx);
         })
         .map_err(|e| notify::Error::io(e).add_path(root))?;
 
@@ -412,6 +449,65 @@ pub(crate) fn build_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sealant_runtime_core::{Clock, IdGenerator, new_runtime_id};
+
+    /// Events dropped while the worker was behind are not trusted to be harmless: once it has read
+    /// the ones kept, it reports the overflow and rescans, and the rescan finds the change no
+    /// event was kept for.
+    #[test]
+    fn events_dropped_from_a_full_queue_are_found_by_a_rescan() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().to_path_buf();
+        let rt = new_runtime_id();
+        let bus = Arc::new(EventBus::new(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            64,
+        ));
+        let mut events = bus.subscribe();
+        let snapshot_config = SnapshotConfig::default();
+        let baseline = snapshot(&root, &snapshot_config);
+        let ctx = WatchContext {
+            root: root.clone(),
+            snapshot_config,
+            bus,
+            execution: crate::ActiveExecutions::new(None),
+        };
+        // A write whose events the full queue dropped: the one event kept is someone else's.
+        std::fs::write(root.join("lost.txt"), b"payload").expect("write");
+        let (tx, rx) = lossy_channel(1, "test");
+        let stamp = ctx.execution.attribution();
+        for _ in 0..3 {
+            tx.offer((
+                notify::Event::new(EventKind::Access(notify::event::AccessKind::Any)),
+                stamp.clone(),
+            ));
+        }
+        drop(tx);
+        let mut state = WorkerState {
+            current: baseline,
+            watched: HashSet::new(),
+        };
+        run_worker(&ctx, &Mutex::new(None), &mut state, &rx);
+
+        let mut seen = Vec::new();
+        while let Ok(env) = events.try_recv() {
+            seen.push(env.payload);
+        }
+        assert!(
+            matches!(seen.first(), Some(EventPayload::FileWatchOverflow(_))),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|p| matches!(
+                p,
+                EventPayload::FileChange(c)
+                    if c.kind == FileChangeKind::Added && c.path.as_str() == "lost.txt"
+            )),
+            "{seen:?}"
+        );
+    }
 
     /// SLNT-758: a directory created inside a new directory after the walk listed it, but before
     /// the walk's watches exist, raises no event of its own. It is watched all the same: a file
@@ -421,7 +517,7 @@ mod tests {
     fn a_directory_made_between_the_listing_and_the_watch_is_watched() {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path().to_path_buf();
-        let (tx, rx) = mpsc::channel::<notify::Event>();
+        let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
                 let _ = tx.send(event);

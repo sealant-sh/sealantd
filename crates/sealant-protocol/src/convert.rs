@@ -1097,6 +1097,8 @@ impl From<Command> for wire::command::Command {
                 W::RuntimeSyncClock(wire::SyncClockArgs { unix_epoch_ns })
             }
             Command::EventsReplaySpooled => W::EventsReplaySpooled(wire::Empty {}),
+            Command::EventsClaimSpooled => W::EventsClaimSpooled(wire::Empty {}),
+            Command::EventsAckSpooled => W::EventsAckSpooled(wire::Empty {}),
             Command::AttachSession(a) => W::AttachSession(a.into()),
             Command::DetachSession { channel_id } => W::DetachSession(wire::DetachSessionArgs {
                 channel_id: channel_id.into_inner(),
@@ -1204,6 +1206,8 @@ impl TryFrom<wire::command::Command> for Command {
                 unix_epoch_ns: a.unix_epoch_ns,
             },
             W::EventsReplaySpooled(_) => Command::EventsReplaySpooled,
+            W::EventsClaimSpooled(_) => Command::EventsClaimSpooled,
+            W::EventsAckSpooled(_) => Command::EventsAckSpooled,
             W::AttachSession(a) => Command::AttachSession(a.try_into()?),
             W::DetachSession(a) => Command::DetachSession {
                 channel_id: ChannelId::new(a.channel_id),
@@ -1552,6 +1556,9 @@ impl From<CommandResult> for wire::command_result::Result {
             }),
             CommandResult::StreamAttached(s) => W::StreamAttached(wire::StreamAttached {
                 channel_id: s.channel_id.into_inner(),
+                start_sequence: s.start_sequence,
+                first_available_sequence: s.first_available_sequence,
+                next_sequence: s.next_sequence,
             }),
             CommandResult::ProcessAttached(p) => W::ProcessAttached(wire::ProcessAttached {
                 process_id: p.process_id.into_inner(),
@@ -1712,6 +1719,9 @@ impl TryFrom<wire::command_result::Result> for CommandResult {
             }),
             W::StreamAttached(s) => CommandResult::StreamAttached(StreamAttached {
                 channel_id: ChannelId::new(s.channel_id),
+                start_sequence: s.start_sequence,
+                first_available_sequence: s.first_available_sequence,
+                next_sequence: s.next_sequence,
             }),
             W::ProcessAttached(p) => CommandResult::ProcessAttached(ProcessAttached {
                 process_id: ProcessId::new(p.process_id),
@@ -2298,14 +2308,18 @@ mod tests {
             });
             assert_eq!(decode_server(&encode_server(&msg)).expect("decode"), msg);
         }
-        let request = ClientMessage::Request(ControlRequest::new(
-            RequestId::new("req_replay"),
+        for command in [
             Command::EventsReplaySpooled,
-        ));
-        assert_eq!(
-            decode_client(&encode_client(&request)).expect("decode"),
-            request
-        );
+            Command::EventsClaimSpooled,
+            Command::EventsAckSpooled,
+        ] {
+            let request =
+                ClientMessage::Request(ControlRequest::new(RequestId::new("req_replay"), command));
+            assert_eq!(
+                decode_client(&encode_client(&request)).expect("decode"),
+                request
+            );
+        }
         let reply = ServerMessage::Response(ControlResponse::ok_with(
             RequestId::new("req_replay"),
             CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events: 12 }),

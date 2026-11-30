@@ -12,4 +12,4 @@ pub mod pty;
 pub mod session;
 
 pub use journal::{JournalChunk, SessionJournal};
-pub use session::{LeaderIo, SessionRegistry, SessionRuntime};
+pub use session::{AttachCursor, LeaderIo, SessionRegistry, SessionRuntime};

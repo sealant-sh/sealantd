@@ -10,6 +10,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod idgen;
+pub mod lossy;
 pub mod redact;
 pub mod status;
 

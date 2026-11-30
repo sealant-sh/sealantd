@@ -31,8 +31,8 @@ async fn the_offline_report_is_the_booted_one() {
         printed,
         format!(
             "{{\"schemaVersion\":{},\"daemonVersion\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\
-             \"supports\":[\"dotfiles.user\",\"events.lagged.v1\",\"events.spool-replay.v1\",\
-             \"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
+             \"supports\":[\"dotfiles.user\",\"events.lagged.v1\",\"events.spool-ack.v1\",\
+             \"events.spool-replay.v1\",\"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
              \"sftp.user\"]}}\n",
             sealant_protocol::SCHEMA_VERSION,
             env!("CARGO_PKG_VERSION"),
@@ -79,6 +79,7 @@ async fn the_offline_report_is_the_booted_one() {
     assert_eq!(supports, booted.supports);
     for name in [
         "events.lagged.v1",
+        "events.spool-ack.v1",
         "events.spool-replay.v1",
         "exec.user",
         "dotfiles.user",

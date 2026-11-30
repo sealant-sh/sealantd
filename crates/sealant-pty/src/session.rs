@@ -730,6 +730,8 @@ impl SessionRuntime {
     /// subscription, never the PTY reader or another attachment. A subscriber that falls behind
     /// the retained journal ends with an error instead of silently dropping output.
     ///
+    /// Returns where the subscription starts in the journal, and what the journal held then.
+    ///
     /// # Errors
     /// Returns a [`ControlError`] if the session is unknown.
     pub async fn attach(
@@ -738,19 +740,22 @@ impl SessionRuntime {
         channel_id: ChannelId,
         out_tx: mpsc::Sender<ServerMessage>,
         from_sequence: Option<u64>,
-    ) -> Result<(), ControlError> {
+    ) -> Result<AttachCursor, ControlError> {
         let entry = self
             .registry
             .get(session_id)
             .ok_or_else(|| ControlError::session_not_found(session_id.to_string()))?;
         let changed = entry.output_changed.subscribe();
-        let cursor = {
+        let attached = {
             let journal = entry.journal.lock().unwrap_or_else(|e| e.into_inner());
-            from_sequence.map_or_else(
-                || journal.next_seq(),
-                |from| from.clamp(journal.first_seq(), journal.next_seq()),
-            )
+            let (first, next) = (journal.first_seq(), journal.next_seq());
+            AttachCursor {
+                start: from_sequence.map_or(next, |from| from.clamp(first, next)),
+                first,
+                next,
+            }
         };
+        let cursor = attached.start;
         let (cancel, mut cancelled) = oneshot::channel();
         // Register before spawning so an immediate detach cannot miss its subscription.
         entry
@@ -775,7 +780,7 @@ impl SessionRuntime {
                 attached.remove(&channel_id);
             }
         });
-        Ok(())
+        Ok(attached)
     }
 
     /// Whether the session currently has no output subscriptions.
@@ -1284,6 +1289,17 @@ async fn capture_stderr(stderr: ChildStderr, chunk_size: usize, fanout: Fanout) 
 
 /// Replay and tail from one cursor. Only this task waits for its connection's outbound queue;
 /// the capture reader merely appends and wakes it. Batches keep per-subscriber memory bounded.
+/// Where an output subscription starts in a session's journal ([`SessionRuntime::attach`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachCursor {
+    /// The sequence of the first data frame the subscription sends.
+    pub start: u64,
+    /// The oldest sequence the journal held at attach.
+    pub first: u64,
+    /// The sequence the journal's next record takes, as of attach.
+    pub next: u64,
+}
+
 async fn follow_journal(
     entry: &SessionEntry,
     channel_id: &ChannelId,

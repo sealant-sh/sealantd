@@ -666,6 +666,15 @@ pub enum Command {
     /// before every event is sent hands it back whole, for the next ask.
     #[serde(rename = "events.replaySpooled")]
     EventsReplaySpooled,
+    /// As [`Command::EventsReplaySpooled`], but the events stay spooled, and no other connection
+    /// gets them, until this connection sends [`Command::EventsAckSpooled`]. A connection that
+    /// closes first hands them back whole, for the next ask.
+    #[serde(rename = "events.claimSpooled")]
+    EventsClaimSpooled,
+    /// The events this connection's [`Command::EventsClaimSpooled`] sent are stored, so the
+    /// daemon may delete them. Accepted, and a no-op, when the connection holds none.
+    #[serde(rename = "events.ackSpooled")]
+    EventsAckSpooled,
 }
 
 /// What a `capture.flush` waits for.
@@ -737,6 +746,8 @@ impl Command {
             Self::DotfilesApply(_) => "dotfiles.apply",
             Self::RuntimeSyncClock { .. } => "runtime.syncClock",
             Self::EventsReplaySpooled => "events.replaySpooled",
+            Self::EventsClaimSpooled => "events.claimSpooled",
+            Self::EventsAckSpooled => "events.ackSpooled",
         }
     }
 
@@ -835,6 +846,16 @@ pub const METHODS: &[Method] = &[
         "events.replaySpooled",
         "events_replay_spooled",
         "replay spooled events",
+    ),
+    method(
+        "events.claimSpooled",
+        "events_claim_spooled",
+        "claim spooled events",
+    ),
+    method(
+        "events.ackSpooled",
+        "events_ack_spooled",
+        "acknowledge spooled events",
     ),
 ];
 
@@ -1166,6 +1187,17 @@ pub struct ShutdownAccepted {
 pub struct StreamAttached {
     /// The newly minted output channel.
     pub channel_id: ChannelId,
+    /// The journal sequence of the channel's first data frame: the asked-for `fromSequence`
+    /// clamped to the retained journal, or the next sequence for a live tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_sequence: Option<u64>,
+    /// The oldest sequence the journal held at attach. A `fromSequence` below it asked for output
+    /// that had already rotated away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_available_sequence: Option<u64>,
+    /// The sequence the journal's next record takes, as of attach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_sequence: Option<u64>,
 }
 
 /// Result of an exec-attach (`exec` with `attach: true`): the process was accepted *and* its
@@ -1425,7 +1457,7 @@ pub struct CaptureReplanned {
     pub unchanged: bool,
 }
 
-/// Result of `events.replaySpooled`.
+/// Result of `events.replaySpooled` and `events.claimSpooled`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SpooledEventsReplayed {
