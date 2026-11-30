@@ -523,6 +523,13 @@ message Command {
     // `events.replaySpooled`: send this connection the events an earlier run of the daemon
     // spooled and no client received (`events.spool-replay.v1`).
     Empty events_replay_spooled = 35;
+    // `events.claimSpooled`: as `events.replaySpooled`, but sealantd keeps the events spooled
+    // until this connection sends `events.ackSpooled`; a connection that closes first hands them
+    // back for the next ask (`events.spool-ack.v1`).
+    Empty events_claim_spooled = 36;
+    // `events.ackSpooled`: the events this connection's `events.claimSpooled` sent are stored, so
+    // sealantd may delete them. Accepted, and a no-op, when the connection holds none.
+    Empty events_ack_spooled = 37;
   }
 }
 
@@ -606,8 +613,8 @@ message ClockSynced {
   bool stepped = 1;
   int64 drift_ms = 2;
 }
-// `events.replaySpooled`: how many spooled events were sent on the connection, as ordinary
-// events, before this result.
+// `events.replaySpooled` and `events.claimSpooled`: how many spooled events were sent on the
+// connection, as ordinary events, before this result.
 message SpooledEventsReplayed { uint64 events = 1; }
 message SessionOpened { string session_id = 1; string process_id = 2; int32 pid = 3; }
 
@@ -672,7 +679,17 @@ message RuntimeMetrics {
 }
 
 message ShutdownAccepted { uint64 grace_millis = 1; }
-message StreamAttached { string channel_id = 1; }
+message StreamAttached {
+  string channel_id = 1;
+  // The journal sequence of the first data frame the channel sends: `from_sequence` clamped to
+  // the retained journal, or the next sequence for a live tail. Absent from an older daemon.
+  optional uint64 start_sequence = 2;
+  // The oldest sequence the session's journal still held at attach. A `from_sequence` below it
+  // asked for output the journal had already rotated away.
+  optional uint64 first_available_sequence = 3;
+  // The sequence the journal's next record takes, as of attach.
+  optional uint64 next_sequence = 4;
+}
 message ForwardOpened { string channel_id = 1; optional string bound_session_id = 2; }
 message SftpOpened { string channel_id = 1; }
 message ProcessAttached { string process_id = 1; int32 pid = 2; int32 pgid = 3; string channel_id = 4; }

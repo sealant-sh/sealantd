@@ -22,6 +22,54 @@ export interface ChannelTransport {
   sendEnd(channelId: string, end?: StreamEnd): void;
   /** Detach this channel from the client's demux table once it is fully closed. */
   release(channelId: string): void;
+  /**
+   * The channel held more unread bytes than its {@link ChannelOptions.maxInboundBytes} and
+   * failed: the transport may tell sealantd to stop sending on it. Called before `release`.
+   */
+  overflowed?(channelId: string): void;
+}
+
+/**
+ * One inbound data frame: its bytes and the sequence sealantd stamped on it. On a session attach
+ * the sequence is the output journal's, so `fromSequence: seq + 1n` resumes after this frame, and
+ * a jump between two frames is output the journal rotated away. Other channels number their own
+ * frames.
+ */
+export interface ChannelFrame {
+  readonly seq: bigint;
+  readonly data: Uint8Array;
+}
+
+/**
+ * The most bytes a channel holds unread, by default: 64 MiB, room for a session's whole retained
+ * journal (two segments of 16 MiB) replayed with nobody reading yet.
+ */
+export const DEFAULT_MAX_CHANNEL_INBOUND_BYTES = 64 * 1024 * 1024;
+
+/** Options for a {@link Channel}. */
+export interface ChannelOptions {
+  /**
+   * The most bytes the channel holds unread (default {@link DEFAULT_MAX_CHANNEL_INBOUND_BYTES};
+   * `Infinity` for no limit, when the transport bounds them itself). Past it the channel drops
+   * what it holds and fails with {@link ChannelOverflowError}, rather than grow without bound.
+   */
+  maxInboundBytes?: number;
+}
+
+/**
+ * A channel's reader fell more than {@link ChannelOptions.maxInboundBytes} behind, and the
+ * channel failed rather than hold more. The bytes it held unread are gone; on a session attach,
+ * attach again from the last `seq` read.
+ */
+export class ChannelOverflowError extends Error {
+  readonly channelId: string;
+  readonly maxInboundBytes: number;
+  constructor(channelId: string, maxInboundBytes: number) {
+    super(`channel ${channelId} held more than ${maxInboundBytes} unread bytes`);
+    this.name = "ChannelOverflowError";
+    this.channelId = channelId;
+    this.maxInboundBytes = maxInboundBytes;
+  }
 }
 
 /** Why a channel fully closed: a daemon `StreamEnd`, a local `destroy()` teardown, or the
@@ -34,10 +82,12 @@ export type ChannelClose =
 
 /**
  * One demultiplexed byte channel. It is an async-iterable of inbound `Uint8Array` chunks (the bytes
- * the daemon wrote on this `channelId`) and exposes `write`/`end` for outbound bytes.
+ * the daemon wrote on this `channelId`), {@link Channel.frames} yields the same chunks with their
+ * wire sequence, and `write`/`end` carry outbound bytes.
  *
- * Inbound chunks queue until consumed, and a forward connection counts them against its high-water
- * mark; `closed` resolves with the close cause.
+ * Inbound chunks queue until consumed, up to {@link ChannelOptions.maxInboundBytes}; past it the
+ * channel fails with {@link ChannelOverflowError}. A forward connection also counts them against
+ * its high-water mark and pauses its connection. `closed` resolves with the close cause.
  *
  * Flow control is the connection's, not credits: `write` returns `false` once the connection's
  * outbound buffer is full ({@link Channel.drained} says when to go on), and the daemon stops
@@ -49,8 +99,12 @@ export class Channel implements AsyncIterable<Uint8Array> {
   readonly channelId: string;
 
   #transport: ChannelTransport;
-  #inbound: Uint8Array[] = [];
-  #waiters: Array<(result: IteratorResult<Uint8Array>) => void> = [];
+  #inbound: ChannelFrame[] = [];
+  #queuedBytes = 0;
+  #maxInboundBytes: number;
+  /** The overflow the reader has not been told of yet. */
+  #overflow: ChannelOverflowError | undefined;
+  #waiters: Array<(result: IteratorResult<ChannelFrame>) => void> = [];
   /** Outbound half-closed: we have sent our `StreamEnd`; `write` is now rejected.
    * Inbound delivery is unaffected — this is the SSH-style half-close. */
   #outboundClosed = false;
@@ -64,9 +118,14 @@ export class Channel implements AsyncIterable<Uint8Array> {
    * `StreamEnd`, at which point it resolves as `remote`. */
   readonly closed: Promise<ChannelClose>;
 
-  constructor(channelId: string, transport: ChannelTransport) {
+  constructor(channelId: string, transport: ChannelTransport, options: ChannelOptions = {}) {
+    const max = options.maxInboundBytes ?? DEFAULT_MAX_CHANNEL_INBOUND_BYTES;
+    if (max !== Infinity && !(Number.isSafeInteger(max) && max > 0)) {
+      throw new RangeError(`maxInboundBytes must be a positive integer or Infinity, got ${max}`);
+    }
     this.channelId = channelId;
     this.#transport = transport;
+    this.#maxInboundBytes = max;
     this.closed = new Promise((resolve) => {
       this.#resolveClosed = resolve;
     });
@@ -90,16 +149,46 @@ export class Channel implements AsyncIterable<Uint8Array> {
 
   // --- inbound (demux target; called by the client) -------------------------------------------
 
-  /** Route an inbound `StreamFrame::Data` payload into this channel's byte stream. */
-  pushData(data: Uint8Array): void {
+  /** The bytes queued unread. */
+  get queuedBytes(): number {
+    return this.#queuedBytes;
+  }
+
+  /** Route an inbound `StreamFrame::Data` payload, and its wire `seq`, into this channel. */
+  pushData(data: Uint8Array, seq: bigint = 0n): void {
     if (this.#closed) return;
+    const frame: ChannelFrame = { seq, data };
     const waiter = this.#waiters.shift();
     if (waiter) {
-      waiter({ value: data, done: false });
+      waiter({ value: frame, done: false });
+    } else if (this.#queuedBytes + data.byteLength > this.#maxInboundBytes) {
+      this.overflow();
     } else {
-      this.#inbound.push(data);
+      this.#inbound.push(frame);
+      this.#queuedBytes += data.byteLength;
       this.#transport.inboundQueued(data.byteLength);
     }
+  }
+
+  /**
+   * More arrived for this channel than it may hold unread: drop what it holds and fail it with
+   * {@link ChannelOverflowError}, which its reader's next `next()` throws.
+   */
+  overflow(): void {
+    if (this.#closed) return;
+    const error = new ChannelOverflowError(this.channelId, this.#maxInboundBytes);
+    this.#overflow = error;
+    this.#dropQueued();
+    this.#transport.overflowed?.(this.channelId);
+    if (!this.#outboundClosed) {
+      this.#outboundClosed = true;
+      try {
+        this.#transport.sendEnd(this.channelId);
+      } catch {
+        // The connection is going: nothing more will arrive anyway.
+      }
+    }
+    this.#finish({ kind: "error", error });
   }
 
   /** Route an inbound `StreamFrame::End`: drain queued bytes, then close the iterator. */
@@ -162,31 +251,65 @@ export class Channel implements AsyncIterable<Uint8Array> {
       }
       this.#finish({ kind: "local" });
     }
-    const dropped = this.#inbound.splice(0);
-    const bytes = dropped.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    this.#dropQueued();
+  }
+
+  #dropQueued(): void {
+    this.#inbound = [];
+    const bytes = this.#queuedBytes;
+    this.#queuedBytes = 0;
     if (bytes > 0) this.#transport.inboundQueued(-bytes);
   }
 
   // --- async iteration --------------------------------------------------------------------------
 
   [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+    const frames = this.frames();
     return {
-      next: (): Promise<IteratorResult<Uint8Array>> => {
+      next: async (): Promise<IteratorResult<Uint8Array>> => {
+        const result = await frames.next();
+        return result.done ? result : { value: result.value.data, done: false };
+      },
+      return: async (): Promise<IteratorResult<Uint8Array>> => {
+        await frames.return();
+        return { value: undefined, done: true };
+      },
+    };
+  }
+
+  /**
+   * The inbound chunks with the sequence sealantd stamped on each ({@link ChannelFrame}). It
+   * reads the same queue as iterating the channel itself: each chunk goes to one of them. After
+   * an overflow, `next()` throws {@link ChannelOverflowError} once, then ends.
+   */
+  frames(): AsyncIterableIterator<ChannelFrame> & {
+    return(): Promise<IteratorResult<ChannelFrame>>;
+  } {
+    const iterator = {
+      [Symbol.asyncIterator]: () => iterator,
+      next: (): Promise<IteratorResult<ChannelFrame>> => {
         const queued = this.#inbound.shift();
         if (queued !== undefined) {
-          this.#transport.inboundQueued(-queued.byteLength);
+          this.#queuedBytes -= queued.data.byteLength;
+          this.#transport.inboundQueued(-queued.data.byteLength);
           return Promise.resolve({ value: queued, done: false });
+        }
+        const overflow = this.#overflow;
+        if (overflow) {
+          this.#overflow = undefined;
+          return Promise.reject(overflow);
         }
         if (this.#closed) return Promise.resolve({ value: undefined, done: true });
         return new Promise((resolve) => this.#waiters.push(resolve));
       },
-      // The consumer stopped iterating (e.g. `break`): they will read no more inbound bytes, so this
-      // is a real teardown, not a half-close. Destroy fully.
-      return: (): Promise<IteratorResult<Uint8Array>> => {
+      // The consumer stopped iterating (e.g. `break`): they will read no more inbound bytes, so
+      // this is a real teardown, not a half-close. Destroy fully.
+      return: (): Promise<IteratorResult<ChannelFrame>> => {
         this.destroy();
         return Promise.resolve({ value: undefined, done: true });
       },
     };
+    return iterator;
   }
 
   /** Internal: mark closed once, drain waiters, resolve `closed`, and detach from the demux table. */

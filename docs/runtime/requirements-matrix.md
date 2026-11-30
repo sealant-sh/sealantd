@@ -90,9 +90,11 @@ plus a durable delivery mode in `sealant-telemetry`. 75 tests on linux/amd64.
   §16 failure matrix (16 tests): truncated/corrupt/oversized records, rotation, idempotent replay,
   restart survival, disk-limit eviction.
 - **PIPE**: durable, spool-backed `EventBus` mode (optimistic broadcast-ack) — `publish` → bounded
-  queue → delivery task spools (write-ahead) → broadcasts → periodic flush+ack; **holds un-acked
-  events on restart until a client replays them with `events.replaySpooled`** (acks wait until it
-  has). Priority backpressure: low/normal dropped with `telemetry.dropped` accounting,
+  queue → delivery task spools (write-ahead) → broadcasts → periodic flush+ack. An ack reaches only
+  events broadcast while a connection that asks for the spool was open; **events no such client
+  took (an earlier run's, or this run's while none was connected) stay spooled until a client replays them with
+  `events.replaySpooled`**, or claims them with `events.claimSpooled` and acknowledges them with
+  `events.ackSpooled`. Priority backpressure: low/normal dropped with `telemetry.dropped` accounting,
   **critical delivered inline (never silently lost)**. Single-point sequencing retained.
 - **Wiring**: `--spool-dir` enables durability; `health`/`getRuntimeMetrics` report dropped /
   queueDepth / spoolBytes. Smoke-verified end-to-end (spool segment written, events stream).

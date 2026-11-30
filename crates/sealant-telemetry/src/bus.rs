@@ -6,12 +6,16 @@
 //! Two delivery modes:
 //! - **Direct** (default, used by unit tests): `publish` broadcasts immediately.
 //! - **Durable**: `publish` hands the event to a bounded queue; a delivery task spools each event
-//!   (write-ahead durability), broadcasts it, and periodically flushes + acks the spool. On startup
-//!   the task holds the events an earlier run spooled and never acked (the backlog) until a
-//!   control connection claims them ([`EventBus::claim_backlog`]); acks wait until it has. Under
-//!   queue pressure, low/normal events are dropped with explicit `telemetry.dropped` accounting
-//!   while critical events are delivered inline so they are never silently lost (optimistic
-//!   broadcast-ack model).
+//!   (write-ahead durability), broadcasts it, and periodically flushes + acks the spool. An event
+//!   counts as delivered, and an ack may delete it, only when a sink ([`EventBus::sink`]: a client
+//!   that takes the spool's events, not one that only watches) was connected to receive it. One
+//!   broadcast while none was stops acks short of it until a claim has sent it
+//!   ([`EventBus::claim_backlog`]). On startup
+//!   the task holds the events an earlier run spooled and never acked (the backlog) the same way:
+//!   acks wait until a claim has sent them. The spool's disk limit still evicts the oldest, so a
+//!   workspace no client ever reads cannot fill its disk. Under queue pressure, low/normal events
+//!   are dropped with explicit `telemetry.dropped` accounting while critical events are delivered
+//!   inline so they are never silently lost.
 //!
 //! A subscriber that falls more than the channel's capacity behind misses events. A
 //! [`Subscription`] says so ([`EventDelivery::Lagged`]) and re-sends the critical events it missed,
@@ -20,7 +24,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use sealant_eventlog::{Spool, SpoolSnapshot};
@@ -134,8 +138,40 @@ enum Backlog {
     Done,
     /// Waiting for a connection to claim them.
     Waiting(SpoolSnapshot),
-    /// A connection is sending them.
+    /// A claim holds them.
     Claimed,
+}
+
+/// The sequences of this run's events that were spooled while no sink was connected to receive
+/// them, oldest and newest. Events between them that a sink did receive are sent again by a
+/// claim; a client tells them apart by `eventId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Missed {
+    first: u64,
+    last: u64,
+}
+
+/// What a [`BacklogClaim`] sends, and whether one is out.
+#[derive(Debug)]
+struct Replay {
+    backlog: Backlog,
+    missed: Option<Missed>,
+    claimed: bool,
+}
+
+impl Replay {
+    fn miss(&mut self, sequence: u64) {
+        self.missed = Some(match self.missed {
+            None => Missed {
+                first: sequence,
+                last: sequence,
+            },
+            Some(m) => Missed {
+                first: m.first.min(sequence),
+                last: m.last.max(sequence),
+            },
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -143,16 +179,34 @@ struct Durable {
     submit_tx: mpsc::Sender<EventEnvelope>,
     rx_holder: Mutex<Option<mpsc::Receiver<EventEnvelope>>>,
     spool: Arc<Mutex<Spool>>,
-    high_water: AtomicU64,
+    /// One past the highest sequence delivered: broadcast to a sink, or sent by a claim. 0 when
+    /// none was.
+    delivered_end: AtomicU64,
     flush_interval: Duration,
     queue_capacity: u64,
-    backlog: Mutex<Backlog>,
+    replay: Mutex<Replay>,
+}
+
+impl Durable {
+    /// The sequence an ack may delete up to, or `None` while nothing may go: an earlier run's
+    /// backlog not yet sent, or nothing delivered below this run's first missed event.
+    fn ack_point(&self) -> Option<u64> {
+        let replay = lock(&self.replay);
+        if !matches!(replay.backlog, Backlog::Done) {
+            return None;
+        }
+        let delivered = self.delivered_end.load(Ordering::Relaxed).checked_sub(1)?;
+        match replay.missed {
+            None => Some(delivered),
+            Some(missed) => missed.first.checked_sub(1).map(|cap| cap.min(delivered)),
+        }
+    }
 }
 
 #[derive(Debug)]
 enum Delivery {
     Direct,
-    Durable(Durable),
+    Durable(Box<Durable>),
 }
 
 /// The runtime-wide event bus.
@@ -167,6 +221,8 @@ pub struct EventBus {
     delivery: Delivery,
     sender: broadcast::Sender<EventEnvelope>,
     retained: Arc<Mutex<Retained>>,
+    /// Sinks connected now ([`EventBus::sink`]).
+    sinks: Arc<AtomicUsize>,
 }
 
 impl EventBus {
@@ -189,6 +245,7 @@ impl EventBus {
             delivery: Delivery::Direct,
             sender,
             retained: Arc::default(),
+            sinks: Arc::default(),
         }
     }
 
@@ -213,17 +270,22 @@ impl EventBus {
             sequence: AtomicU64::new(0),
             emitted: AtomicU64::new(0),
             drops: DropCounters::default(),
-            delivery: Delivery::Durable(Durable {
+            delivery: Delivery::Durable(Box::new(Durable {
                 submit_tx,
                 rx_holder: Mutex::new(Some(submit_rx)),
                 spool: Arc::new(Mutex::new(spool)),
-                high_water: AtomicU64::new(0),
+                delivered_end: AtomicU64::new(0),
                 flush_interval,
                 queue_capacity: capacity as u64,
-                backlog: Mutex::new(Backlog::Done),
-            }),
+                replay: Mutex::new(Replay {
+                    backlog: Backlog::Done,
+                    missed: None,
+                    claimed: false,
+                }),
+            })),
             sender,
             retained: Arc::default(),
+            sinks: Arc::default(),
         }
     }
 
@@ -259,12 +321,12 @@ impl EventBus {
                 },
                 _ = flush.tick() => {
                     {
-                        // The backlog's segments stay until it is sent: an ack could delete them.
-                        let backlog_done = matches!(*lock(&durable.backlog), Backlog::Done);
+                        // Only what a sink received, or a claim sent, may go.
+                        let ack = durable.ack_point();
                         let mut spool = lock(&durable.spool);
                         let _ = spool.flush();
-                        if backlog_done {
-                            let _ = spool.ack(durable.high_water.load(Ordering::Relaxed));
+                        if let Some(up_to) = ack {
+                            let _ = spool.ack(up_to);
                         }
                     }
                     let total = self.drops.total();
@@ -280,7 +342,8 @@ impl EventBus {
     /// Keep the events an earlier run spooled and never acked for [`EventBus::claim_backlog`].
     /// Broadcasting them now would reach no one: no control connection is up this early in boot.
     fn hold_backlog(&self, durable: &Durable) {
-        let spool = &mut *lock(&durable.spool);
+        let mut guard = lock(&durable.spool);
+        let spool = &mut *guard;
         // A spool written by an older daemon can hold `process.started` events with their argument
         // text. Rewrite them on disk before anything is replayed, so the text neither stays in the
         // active segment (which an ack never deletes) nor reaches a subscriber.
@@ -297,73 +360,138 @@ impl EventBus {
                  acknowledged and deleted"
             ),
         }
-        match spool.snapshot() {
+        let snapshot = spool.snapshot();
+        drop(guard);
+        match snapshot {
             Ok(snapshot) if snapshot.record_count() > 0 => {
                 tracing::info!(
                     records = snapshot.record_count(),
                     "spooled events from an earlier run wait for a client to replay them"
                 );
-                *lock(&durable.backlog) = Backlog::Waiting(snapshot);
+                lock(&durable.replay).backlog = Backlog::Waiting(snapshot);
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "spooled events could not be read"),
         }
     }
 
-    /// Take the events an earlier run spooled and never acked, to send them to one client. `None`
-    /// when there are none, they were already sent, another claim is sending them, or the bus is
-    /// not durable. Dropping the claim before [`BacklogClaim::finish`] hands every event back for
-    /// the next claim; the spool keeps them (no ack deletes them) until one finishes.
+    /// Take the spooled events no client has received, to send them to one client: those an
+    /// earlier run spooled and never acked, then those of this run spooled while no sink was
+    /// connected. `None` when there are none, another claim is out, or the bus is not
+    /// durable. Dropping the claim before [`BacklogClaim::finish`] hands every event back for the
+    /// next claim; the spool keeps them (no ack deletes them) until one finishes. A caller that
+    /// must know the client stored them first holds the claim until the client says so.
     #[must_use]
     pub fn claim_backlog(self: &Arc<Self>) -> Option<BacklogClaim> {
         let Delivery::Durable(durable) = &self.delivery else {
             return None;
         };
-        let mut backlog = lock(&durable.backlog);
-        if !matches!(*backlog, Backlog::Waiting(_)) {
+        let (earlier, missed) = {
+            let mut replay = lock(&durable.replay);
+            if replay.claimed
+                || (!matches!(replay.backlog, Backlog::Waiting(_)) && replay.missed.is_none())
+            {
+                return None;
+            }
+            replay.claimed = true;
+            let earlier = match std::mem::replace(&mut replay.backlog, Backlog::Done) {
+                Backlog::Waiting(snapshot) => {
+                    replay.backlog = Backlog::Claimed;
+                    Some(snapshot)
+                }
+                other => {
+                    replay.backlog = other;
+                    None
+                }
+            };
+            (earlier, replay.missed)
+        };
+        // This run's missed events are read from what the spool holds now.
+        let current = missed.and_then(|missed| match lock(&durable.spool).snapshot() {
+            Ok(snapshot) => Some((snapshot, missed)),
+            Err(error) => {
+                tracing::warn!(%error, "this run's spooled events could not be read");
+                None
+            }
+        });
+        let claim = BacklogClaim {
+            bus: self.clone(),
+            earlier,
+            current,
+        };
+        if claim.earlier.is_none() && claim.current.is_none() {
             return None;
         }
-        let Backlog::Waiting(snapshot) = std::mem::replace(&mut *backlog, Backlog::Claimed) else {
-            return None;
-        };
-        Some(BacklogClaim {
-            bus: self.clone(),
-            snapshot: Some(snapshot),
-        })
+        Some(claim)
     }
 
-    fn backlog_finished(&self, max_sequence: Option<u64>) {
+    /// A claim sent everything it held.
+    fn claim_finished(&self, earlier: Option<Option<u64>>, sent: Option<Missed>) {
         let Delivery::Durable(durable) = &self.delivery else {
             return;
         };
-        if let Some(sequence) = max_sequence {
-            durable.high_water.fetch_max(sequence, Ordering::Relaxed);
+        let mut replay = lock(&durable.replay);
+        if let Some(max_sequence) = earlier {
+            if let Some(sequence) = max_sequence {
+                durable
+                    .delivered_end
+                    .fetch_max(sequence.saturating_add(1), Ordering::Relaxed);
+            }
+            replay.backlog = Backlog::Done;
         }
-        *lock(&durable.backlog) = Backlog::Done;
+        if let Some(sent) = sent {
+            replay.missed = match replay.missed {
+                // Missed below what was sent since the claim began: keep it all.
+                Some(m) if m.first < sent.first => Some(m),
+                Some(m) if m.last > sent.last => Some(Missed {
+                    first: sent.last + 1,
+                    last: m.last,
+                }),
+                _ => None,
+            };
+        }
+        replay.claimed = false;
     }
 
-    fn backlog_returned(&self, snapshot: SpoolSnapshot) {
-        if let Delivery::Durable(durable) = &self.delivery {
-            *lock(&durable.backlog) = Backlog::Waiting(snapshot);
+    /// A claim was dropped before it finished: what it held waits for the next.
+    fn claim_returned(&self, earlier: Option<SpoolSnapshot>) {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return;
+        };
+        let mut replay = lock(&durable.replay);
+        if let Some(snapshot) = earlier {
+            replay.backlog = Backlog::Waiting(snapshot);
         }
+        replay.claimed = false;
     }
 
     fn deliver_durable(&self, durable: &Durable, env: EventEnvelope) {
         let seq = env.sequence.get();
         let ts = env.observed_at.get();
         let bytes = sealant_protocol::encode_event(&env);
-        {
+        let spooled = {
             let mut spool = durable.spool.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = spool.append(seq, ts, &bytes) {
-                tracing::warn!(%error, seq, "spool append failed");
+            match spool.append(seq, ts, &bytes) {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(%error, seq, "spool append failed");
+                    false
+                }
             }
+        };
+        if self.broadcast(env) {
+            durable
+                .delivered_end
+                .fetch_max(seq.saturating_add(1), Ordering::Relaxed);
+        } else if spooled {
+            // No sink got it: no ack may delete it until a claim sends it.
+            lock(&durable.replay).miss(seq);
         }
-        self.broadcast(env);
-        durable.high_water.fetch_max(seq, Ordering::Relaxed);
     }
 
     /// Send `env` to every subscriber, keeping it for a lagging [`Subscription`] if it is critical.
-    fn broadcast(&self, env: EventEnvelope) {
+    /// Returns whether a sink was connected to receive it.
+    fn broadcast(&self, env: EventEnvelope) -> bool {
         let mut retained = lock(&self.retained);
         let position = retained.next;
         retained.next += 1;
@@ -375,7 +503,9 @@ impl EventBus {
             }
             retained.critical.push_back((position, env.clone()));
         }
+        let delivered = self.sinks.load(Ordering::SeqCst) > 0;
         let _ = self.sender.send(env);
+        delivered
     }
 
     fn emit_drop_report(&self, count: u64) {
@@ -491,7 +621,9 @@ impl EventBus {
         let event_id = envelope.event_id.clone();
         self.emitted.fetch_add(1, Ordering::Relaxed);
         match &self.delivery {
-            Delivery::Direct => self.broadcast(envelope),
+            Delivery::Direct => {
+                self.broadcast(envelope);
+            }
             Delivery::Durable(durable) => match durable.submit_tx.try_send(envelope) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(env)) => match env.priority() {
@@ -550,6 +682,18 @@ impl EventBus {
             last_sequence: None,
             resend: VecDeque::new(),
         }
+    }
+
+    /// Count a subscriber as a sink while the returned guard is held: a client that takes
+    /// responsibility for the spool's events (it asks for them), as opposed to one that only
+    /// watches. While one is held, an event the bus broadcasts counts as delivered, and an ack may
+    /// delete it; one broadcast while none is stays spooled for [`EventBus::claim_backlog`]. Take
+    /// it before the claim, on a connection whose subscription is already open, so nothing
+    /// falls between the two.
+    #[must_use]
+    pub fn sink(&self) -> Sink {
+        self.sinks.fetch_add(1, Ordering::SeqCst);
+        Sink(self.sinks.clone())
     }
 
     /// Total events published since startup.
@@ -618,6 +762,17 @@ pub struct Subscription {
     resend: VecDeque<EventEnvelope>,
 }
 
+/// One connected sink ([`EventBus::sink`]): while it is held, what the bus broadcasts counts as
+/// delivered.
+#[derive(Debug)]
+pub struct Sink(Arc<AtomicUsize>);
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Subscription {
     /// The next delivery, or `None` once the bus is gone.
     pub async fn recv(&mut self) -> Option<EventDelivery> {
@@ -658,47 +813,71 @@ impl Subscription {
     }
 }
 
-/// The events an earlier run spooled and never acked, claimed by one client
+/// The spooled events no client has received, claimed by one client
 /// ([`EventBus::claim_backlog`]). Dropped before [`BacklogClaim::finish`], it hands them all back.
 #[derive(Debug)]
 pub struct BacklogClaim {
     bus: Arc<EventBus>,
-    snapshot: Option<SpoolSnapshot>,
+    /// An earlier run's backlog.
+    earlier: Option<SpoolSnapshot>,
+    /// The spool as it was at the claim, and the range of this run's events it sends.
+    current: Option<(SpoolSnapshot, Missed)>,
 }
 
 impl BacklogClaim {
-    /// The next spooled event, oldest first, or `None` once all are read. A record that does not
-    /// decode as an event is skipped. Process argument text is withheld, as on any event.
+    /// The next spooled event, oldest first (an earlier run's, then this run's), or `None` once
+    /// all are read. A record that does not decode as an event is skipped. Process argument text
+    /// is withheld, as on any event.
     ///
     /// # Errors
     /// Returns an I/O error if the spool cannot be read; drop the claim to hand the events back.
     pub fn next_event(&mut self) -> std::io::Result<Option<EventEnvelope>> {
-        let Some(snapshot) = self.snapshot.as_mut() else {
-            return Ok(None);
-        };
-        while let Some(record) = snapshot.next_record()? {
-            if let Ok(mut env) = sealant_protocol::decode_event(&record.payload) {
-                // `hold_backlog` rewrote them on disk already, unless it failed.
-                env.payload.withhold_args();
-                return Ok(Some(env));
+        if let Some(snapshot) = self.earlier.as_mut() {
+            while let Some(record) = snapshot.next_record()? {
+                if let Ok(mut env) = sealant_protocol::decode_event(&record.payload) {
+                    // `hold_backlog` rewrote them on disk already, unless it failed.
+                    env.payload.withhold_args();
+                    return Ok(Some(env));
+                }
+            }
+        }
+        if let Some((snapshot, missed)) = self.current.as_mut() {
+            while let Some(record) = snapshot.next_record()? {
+                if !(missed.first..=missed.last).contains(&record.sequence) {
+                    continue;
+                }
+                // An earlier run's records share the spool, and its sequences.
+                if let Ok(env) = sealant_protocol::decode_event(&record.payload)
+                    && env.runtime_id == self.bus.runtime_id
+                {
+                    return Ok(Some(env));
+                }
             }
         }
         Ok(None)
     }
 
-    /// Every event was sent: the spool may delete them once acks reach them.
+    /// Every event was sent (and, for a caller that waits for it, stored by the client): the
+    /// spool may delete them once acks reach them.
     pub fn finish(mut self) {
-        let max_sequence = self.snapshot.take().and_then(|s| s.max_sequence());
-        self.bus.backlog_finished(max_sequence);
+        let earlier = self.earlier.take().map(|s| s.max_sequence());
+        let sent = self.current.take().map(|(_, missed)| missed);
+        self.bus.claim_finished(earlier, sent);
     }
 }
 
 impl Drop for BacklogClaim {
     fn drop(&mut self) {
-        if let Some(mut snapshot) = self.snapshot.take() {
-            snapshot.rewind();
-            self.bus.backlog_returned(snapshot);
+        // `finish` took both.
+        if self.earlier.is_none() && self.current.is_none() {
+            return;
         }
+        let earlier = self.earlier.take().map(|mut snapshot| {
+            snapshot.rewind();
+            snapshot
+        });
+        self.current = None;
+        self.bus.claim_returned(earlier);
     }
 }
 
@@ -887,6 +1066,97 @@ mod tests {
         })
         .await
         .expect("the sent backlog is acked");
+    }
+
+    fn segments(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).expect("dir").count()
+    }
+
+    /// Wait until `dir` holds `count` segments.
+    async fn segments_become(dir: &std::path::Path, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while segments(dir) != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} segments, found {}", segments(dir)));
+    }
+
+    /// A control plane that is down: events broadcast while no sink is connected stay spooled,
+    /// however many flush ticks pass and whatever a later sink receives, until a claim sends them.
+    #[tokio::test]
+    async fn an_event_no_sink_received_stays_spooled_until_a_claim_sends_it() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let rt = new_runtime_id();
+        let bus = Arc::new(EventBus::durable(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            64,
+            // One event per segment, so an ack that reached any of them would delete it.
+            tiny_spool(dir.path().into()),
+            Duration::from_millis(5),
+        ));
+        // A subscriber that only watches (the boot supervisor, an observer) is no sink.
+        let mut internal = bus.subscription();
+        bus.start_delivery();
+        let missed: Vec<_> = (0..3).map(|_| publish(&bus, exited())).collect();
+        for id in &missed {
+            assert_eq!(&event(next(&mut internal).await).event_id, id);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 3, "no ack deletes what no sink got");
+
+        // A sink comes back and receives the next event: that acks nothing it did not get.
+        let mut client = bus.subscription();
+        let _sink = bus.sink();
+        let live = publish(&bus, exited());
+        assert_eq!(event(next(&mut client).await).event_id, live);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 4);
+
+        // A claim that is dropped part way hands them back; the next sends exactly those.
+        let mut first = claim(&bus).await;
+        assert!(first.next_event().expect("read").is_some());
+        drop(first);
+        let mut second = claim(&bus).await;
+        let ids: Vec<_> = drain(&mut second).into_iter().map(|e| e.event_id).collect();
+        assert_eq!(ids, missed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            segments(dir.path()),
+            4,
+            "a claim not yet finished keeps them"
+        );
+        second.finish();
+        assert!(bus.claim_backlog().is_none(), "sent once");
+
+        // Acks reach them now; the active segment always stays.
+        segments_become(dir.path(), 1).await;
+    }
+
+    #[tokio::test]
+    async fn events_a_sink_received_are_acked() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let rt = new_runtime_id();
+        let bus = Arc::new(EventBus::durable(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            64,
+            tiny_spool(dir.path().into()),
+            Duration::from_millis(5),
+        ));
+        let mut client = bus.subscription();
+        let _sink = bus.sink();
+        bus.start_delivery();
+        for _ in 0..3 {
+            let id = publish(&bus, exited());
+            assert_eq!(event(next(&mut client).await).event_id, id);
+        }
+        segments_become(dir.path(), 1).await;
+        assert!(bus.claim_backlog().is_none(), "nothing was missed");
     }
 
     #[test]

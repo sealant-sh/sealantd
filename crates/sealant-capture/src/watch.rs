@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use sealant_runtime_core::lossy::{Received, lossy_channel};
+
 use crate::aliases::Aliases;
 use crate::engine::Class;
 use crate::gitpack::GitRepo;
@@ -28,6 +30,13 @@ use crate::index::{
     DAEMON_DIR, Suspects, has_component_in, is_git_transient, is_harness_excluded_path, rel_key,
 };
 use crate::longpath;
+
+/// How many backend events wait for the watcher thread at most, by default
+/// ([`WatchPolicy::queue_events`]). An install burst queues far faster than the thread registers
+/// watches: 300 packages under `node_modules` peaked between 16Ki and 64Ki queued events, so
+/// this leaves room for installs a hundred times that. At roughly 250 bytes an event, a thread
+/// that stops altogether holds at most about 256 MiB, where an unbounded queue held all of them.
+pub const EVENT_QUEUE_BOUND: usize = 1 << 20;
 
 /// The `fs.inotify.max_user_watches` sysctl.
 pub const MAX_USER_WATCHES: &str = "/proc/sys/fs/inotify/max_user_watches";
@@ -45,6 +54,9 @@ pub struct WatchPolicy {
     pub budget: Option<usize>,
     /// Try to raise the sysctl when the budget does not fit; never fails, only logs.
     pub raise_limit: bool,
+    /// How many backend events wait for the watcher thread at most. Past it they are dropped
+    /// rather than block the backend, and the class polls, as for `IN_Q_OVERFLOW`.
+    pub queue_events: usize,
 }
 
 impl Default for WatchPolicy {
@@ -53,6 +65,7 @@ impl Default for WatchPolicy {
             enabled: true,
             budget: None,
             raise_limit: false,
+            queue_events: EVENT_QUEUE_BOUND,
         }
     }
 }
@@ -720,12 +733,12 @@ pub fn start(
     }
 
     let watcher_slot: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
-    let (tx, rx) = mpsc::channel::<notify::Event>();
+    // Bounded: the callback never blocks the backend thread. Events it drops while the worker is
+    // behind are reported as an overflow once the worker has caught up, as `IN_Q_OVERFLOW` is.
+    let (tx, rx) = lossy_channel::<notify::Event>(spec.policy.queue_events, "capture watch");
     let mut watcher =
         notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-            Ok(event) => {
-                let _ = tx.send(event);
-            }
+            Ok(event) => tx.offer(event),
             Err(error) => tracing::warn!(%error, "capture watcher error"),
         })?;
     let mut registry = Registry::default();
@@ -792,7 +805,7 @@ pub fn start(
             loop {
                 match rx.recv_timeout(state.retry.tick()) {
                     // A fence ([`WatchHandle::settle`]): every event before it was handled.
-                    Ok(event)
+                    Ok(Received::Item(event))
                         if matches!(event.kind, EventKind::Create(_))
                             && event.paths.iter().any(|p| worker_fence.number(p).is_some()) =>
                     {
@@ -800,7 +813,13 @@ pub fn start(
                             worker_fence.passed(n);
                         }
                     }
-                    Ok(event) => handle_event(&policy, &worker_slot, &mut state, &on_signal, event),
+                    Ok(Received::Item(event)) => {
+                        handle_event(&policy, &worker_slot, &mut state, &on_signal, event);
+                    }
+                    Ok(Received::Lagged { dropped }) => {
+                        tracing::warn!(dropped, "capture watch events were dropped");
+                        on_signal(ChangeSignal::Overflow);
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -1185,6 +1204,41 @@ mod tests {
         assert!(policy.prune_small(&root.join("node_modules"), "node_modules"));
         assert!(!policy.prune_small(&root.join(".git/refs"), "refs"));
         assert!(policy.prune_small(&root.join(".git/objects"), "objects"));
+    }
+
+    /// A burst while the watcher thread is busy fills its queue: the backend drops the rest
+    /// without blocking, and once the thread has caught up it reports an overflow, as
+    /// `IN_Q_OVERFLOW` does, so the class is walked rather than trusted.
+    #[test]
+    fn a_burst_past_the_queue_while_the_thread_is_busy_reports_an_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(Some(held));
+        let (tx, rx) = mpsc::channel();
+        let mut s = spec(&root, None);
+        s.policy.queue_events = 1024;
+        let started = start(
+            &s,
+            Arc::new(move |s| {
+                // The first signal holds the thread until the burst is in.
+                if let Some(held) = held.lock().unwrap().take() {
+                    let _ = held.recv();
+                }
+                let _ = tx.send(s);
+            }),
+        )
+        .unwrap();
+        assert_eq!(started.small, Mode::Watched);
+        fs::write(root.join("src/first.rs"), b"x").unwrap();
+        // Each write raises at least a create and a modify: twice the queue's room and more.
+        for i in 0..1024 {
+            fs::write(root.join(format!("src/f{i}.rs")), b"x").unwrap();
+        }
+        release.send(()).unwrap();
+        assert!(wait_for(&rx, |s| s == ChangeSignal::Overflow));
+        drop(started);
     }
 
     /// Every signal until `pred` holds or 5 s pass: whether it held.

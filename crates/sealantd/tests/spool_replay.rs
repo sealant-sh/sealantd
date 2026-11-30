@@ -1,5 +1,6 @@
-//! Events an earlier run spooled and no client received reach the client that asks for them,
-//! once, with `events.replaySpooled`.
+//! Events spooled that no client received reach the client that asks for them, once, with
+//! `events.replaySpooled`; with `events.claimSpooled`, they stay spooled until it acknowledges
+//! them (`events.ackSpooled`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,7 +60,12 @@ async fn connect(runtime: &Arc<Runtime>) -> DuplexStream {
 /// Ask for the backlog; return the earlier run's events that arrived before the answer, and the
 /// answer.
 async fn replay(client: &mut DuplexStream, id: &str) -> (Vec<EventEnvelope>, u64) {
-    let request = ControlRequest::new(RequestId::new(id), Command::EventsReplaySpooled);
+    ask(client, id, Command::EventsReplaySpooled).await
+}
+
+/// [`replay`] with `command`.
+async fn ask(client: &mut DuplexStream, id: &str, command: Command) -> (Vec<EventEnvelope>, u64) {
+    let request = ControlRequest::new(RequestId::new(id), command);
     let body = sealant_protocol::encode_client(&ClientMessage::Request(request));
     write_frame(client, &body, MAX).await.expect("write");
     let mut earlier = Vec::new();
@@ -88,6 +94,108 @@ async fn replay(client: &mut DuplexStream, id: &str) -> (Vec<EventEnvelope>, u64
     })
     .await
     .expect("the replay is answered")
+}
+
+/// Send `events.ackSpooled` and wait for its answer.
+async fn ack(client: &mut DuplexStream, id: &str) {
+    let request = ControlRequest::new(RequestId::new(id), Command::EventsAckSpooled);
+    let body = sealant_protocol::encode_client(&ClientMessage::Request(request));
+    write_frame(client, &body, MAX).await.expect("write");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let body = read_frame(client, MAX).await.expect("read").expect("frame");
+            if let ServerMessage::Response(response) =
+                sealant_protocol::decode_server(&body).expect("decode")
+                && response.request_id == RequestId::new(id)
+            {
+                assert!(
+                    matches!(response.outcome, ResponseOutcome::Ok { .. }),
+                    "{response:?}"
+                );
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the ack is answered");
+}
+
+/// Ask with `command` until the spool has been read and something comes back.
+async fn ask_until_sent(client: &mut DuplexStream, command: Command) -> (Vec<EventEnvelope>, u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (sent, events) = ask(client, &format!("r_{attempt}"), command.clone()).await;
+            if events > 0 {
+                return (sent, events);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the backlog is sent")
+}
+
+/// A spool directory holding three events an earlier run spooled and no client received.
+fn crashed_spool() -> (tempfile::TempDir, Vec<EventEnvelope>) {
+    let spool_dir = tempfile::tempdir().expect("tmp");
+    let earlier: Vec<_> = (0..3).map(earlier_exit).collect();
+    let mut spool = Spool::open(SpoolConfig {
+        dir: spool_dir.path().into(),
+        segment_bytes: 1 << 20,
+        disk_limit_bytes: 1 << 30,
+        max_payload_bytes: MAX,
+        fsync: FsyncPolicy::Never,
+    })
+    .expect("spool");
+    for env in &earlier {
+        let bytes = sealant_protocol::encode_event(env);
+        spool.append(env.sequence.get(), 0, &bytes).expect("append");
+    }
+    spool.flush().expect("flush");
+    (spool_dir, earlier)
+}
+
+fn started(spool_dir: &std::path::Path) -> Arc<Runtime> {
+    let mut config = RuntimeConfig::new(new_runtime_id());
+    config.workspace_root = std::env::temp_dir();
+    config.spool_dir = Some(spool_dir.into());
+    let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(1000)));
+    runtime.start_telemetry();
+    runtime.mark_healthy();
+    runtime
+}
+
+/// The control plane drops the connection after the events were written to it, before it stored
+/// them: they go to the next client that claims them, and only its acknowledgement lets them go.
+#[tokio::test]
+async fn claimed_events_stay_spooled_until_the_client_acknowledges_them() {
+    let (spool_dir, earlier) = crashed_spool();
+    let runtime = started(spool_dir.path());
+
+    let mut dropped = connect(&runtime).await;
+    let (sent, _) = ask_until_sent(&mut dropped, Command::EventsClaimSpooled).await;
+    assert_eq!(sent, earlier);
+    drop(dropped);
+
+    // The dropped connection's closer hands them back as it is torn down.
+    let mut next = connect(&runtime).await;
+    let (sent, _) = ask_until_sent(&mut next, Command::EventsClaimSpooled).await;
+    assert_eq!(
+        sent, earlier,
+        "the unacknowledged events are sent again, whole"
+    );
+    // Held, not sent: another client asking now gets none of them.
+    let mut other = connect(&runtime).await;
+    let (sent, events) = replay(&mut other, "r_held").await;
+    assert_eq!((sent.len(), events), (0, 0));
+
+    ack(&mut next, "r_ack").await;
+    drop(next);
+    let mut last = connect(&runtime).await;
+    let (sent, events) = ask(&mut last, "r_after", Command::EventsClaimSpooled).await;
+    assert_eq!((sent.len(), events), (0, 0), "acknowledged once, sent once");
 }
 
 #[tokio::test]
@@ -134,7 +242,8 @@ async fn a_restarted_daemon_sends_its_spooled_events_once_to_the_client_that_ask
     })
     .await
     .expect("the backlog is sent");
-    assert_eq!(events, 3);
+    // This run's boot events, spooled before any client connected, come after them.
+    assert!(events > 3, "{events}");
     assert_eq!(
         sent, earlier,
         "every spooled event, in order, before the answer"

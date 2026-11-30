@@ -126,7 +126,8 @@ class ForwardConnection implements ChannelTransport {
       this.#teardown(error instanceof Error ? error : new Error(String(error)));
       return;
     }
-    const channel = new Channel(result.channelId, this);
+    // Pausing the connection bounds what the channel holds: it needs no cap of its own.
+    const channel = new Channel(result.channelId, this, { maxInboundBytes: Infinity });
     this.#state = { kind: "open", channel };
     for (const frame of state.early) this.#deliver(channel, frame);
     state.resolve({ result, channel });
@@ -157,7 +158,7 @@ class ForwardConnection implements ChannelTransport {
     if (frame.channelId !== channel.channelId) return;
     switch (frame.payload.case) {
       case "data":
-        channel.pushData(frame.payload.value);
+        channel.pushData(frame.payload.value, frame.seq);
         break;
       case "end":
         channel.pushEnd(frame.payload.value);

@@ -14,7 +14,7 @@ use sealant_network::owner::refusal_error;
 use sealant_network::{ForwardOwner, ForwardRuntime, NetworkConfig, NetworkRuntime};
 use sealant_process::{AttachSink, ProcessRegistry, ProcessRuntime, SftpRuntime};
 use sealant_protocol::{
-    Capabilities, Command, CommandResult, Confidence, ControlError, ControlRequest,
+    Capabilities, ChannelId, Command, CommandResult, Confidence, ControlError, ControlRequest,
     ControlResponse, EventEnvelope, EventPayload, ExecutionId, Feature, FeatureMatrix,
     FeatureState, ForwardBindingRefusal, ForwardOpened, ForwardProtocol, HealthReport, NetworkMode,
     ProcessAttached, ProcessId, ProcessList, ProcessState, RuntimeHeartbeat, RuntimeMetrics,
@@ -53,7 +53,10 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   notice where it missed events, then the critical ones among them the bus still keeps
 ///   ([`sealant_telemetry::Subscription`]).
 /// - `events.spool-replay.v1`: `events.replaySpooled` sends what an earlier run spooled and no
-///   client received ([`sealant_telemetry::EventBus::claim_backlog`]).
+///   client received ([`sealant_telemetry::EventBus::claim_backlog`]), and what this run spooled
+///   while no connection that asks for the spool was open.
+/// - `events.spool-ack.v1`: `events.claimSpooled` sends the same, and keeps it spooled until the
+///   connection sends `events.ackSpooled`; one that closes first hands it back.
 /// - `sftp.user`: `openSftp` takes a `user` too: the `sftp-server` runs as them, admitted as for
 ///   `exec`.
 /// - `restore.owner_map`: a capture restore takes an owner map (`SEALANT_CAPTURE_OWNER_MAP`),
@@ -64,6 +67,7 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTS: &[&str] = &[
     "dotfiles.user",
     "events.lagged.v1",
+    "events.spool-ack.v1",
     "events.spool-replay.v1",
     "exec.user",
     "forward.owner",
@@ -71,6 +75,14 @@ pub const SUPPORTS: &[&str] = &[
     "restore.owner_map",
     "sftp.user",
 ];
+
+/// The closer key under which a connection holds an `events.claimSpooled` claim. Channel ids
+/// the daemon mints never take it.
+const HELD_SPOOL_CLAIM: &str = "spool-claim";
+
+/// The closer key under which a connection that asked for the spool holds its
+/// [`sealant_telemetry::Sink`].
+const SPOOL_SINK: &str = "spool-sink";
 
 /// The environment entry a test marks its processes with, to narrow a sweep to them.
 pub const SWEEP_MARK_ENV: &str = "SEALANTD_SWEEP_MARK";
@@ -237,6 +249,10 @@ pub struct Runtime {
     /// Admission was closed from the start: a recovery boot, whose disk the daemon before it
     /// wrote — and whose orphans that daemon left, where it could not keep them.
     recovery: AtomicBool,
+    /// The spooled events an `events.claimSpooled` sent, kept spooled until its connection sends
+    /// `events.ackSpooled`. The connection's closer ([`HELD_SPOOL_CLAIM`]) drops it, which hands
+    /// them back for the next ask.
+    held_spool_claim: Arc<Mutex<Option<sealant_telemetry::BacklogClaim>>>,
     /// The last quiesce's outcome (`None`: none ran; `Some(None)`: every writer stopped). A
     /// final flush asked again after one that stopped every writer does not quiesce again:
     /// admission is closed, and nothing is left to stop.
@@ -371,6 +387,7 @@ impl Runtime {
             sweep_scope: Mutex::new(None),
             sweep_exempt_file: Mutex::new(None),
             recovery: AtomicBool::new(false),
+            held_spool_claim: Arc::default(),
             features,
             pidfd_supported,
             subreaper: AtomicBool::new(subreaper),
@@ -1646,7 +1663,9 @@ impl Runtime {
             | Command::CloseForward { .. }
             | Command::OpenSftp(_)
             | Command::CloseSftp { .. }
-            | Command::EventsReplaySpooled => ControlResponse::error(
+            | Command::EventsReplaySpooled
+            | Command::EventsClaimSpooled
+            | Command::EventsAckSpooled => ControlResponse::error(
                 rid,
                 ControlError::unknown_command(
                     "streaming command requires a connection-scoped writer".to_owned(),
@@ -1655,15 +1674,18 @@ impl Runtime {
         }
     }
 
-    /// `events.replaySpooled`: send this connection, as events, what an earlier run spooled and
-    /// no client received, then say how many. A connection that closes first, or a spool that
-    /// cannot be read, hands the whole backlog back for the next ask ([`BacklogClaim`]).
+    /// `events.replaySpooled`: send this connection, as events, what was spooled and no client
+    /// received, then say how many. A connection that closes first, or a spool that cannot be
+    /// read, hands the whole backlog back for the next ask ([`BacklogClaim`]). With `hold`
+    /// (`events.claimSpooled`), the events stay spooled until the connection acknowledges them
+    /// (`events.ackSpooled`), and go back for the next ask if it closes first.
     ///
     /// [`BacklogClaim`]: sealant_telemetry::BacklogClaim
     async fn replay_spooled(
         &self,
         rid: sealant_protocol::RequestId,
         conn: &ConnHandle,
+        hold: bool,
     ) -> ControlResponse {
         let replayed = |events| {
             ControlResponse::ok_with(
@@ -1671,6 +1693,18 @@ impl Runtime {
                 CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events }),
             )
         };
+        // A connection that asks for the spool takes its events from now on: what is broadcast
+        // while it is connected counts as delivered. One that only watches never does.
+        let sink = self.bus.sink();
+        conn.register_closer(ChannelId::new(SPOOL_SINK), Box::new(move || drop(sink)))
+            .await;
+        // The connection's closers may have run before this one was registered: a sink left
+        // behind would count every later event delivered.
+        if conn.closed.is_cancelled()
+            && let Some(release) = conn.take_closer(&ChannelId::new(SPOOL_SINK)).await
+        {
+            release();
+        }
         let Some(mut claim) = self.bus.claim_backlog() else {
             return replayed(0);
         };
@@ -1699,11 +1733,54 @@ impl Runtime {
             }
             events += 1;
         }
-        claim.finish();
+        if hold && events > 0 {
+            self.hold_spool_claim(claim, conn).await;
+        } else {
+            claim.finish();
+        }
         if events > 0 {
-            tracing::info!(events, "replayed spooled events to a client");
+            tracing::info!(events, hold, "replayed spooled events to a client");
         }
         replayed(events)
+    }
+
+    /// Keep `claim` until `conn` acknowledges it, or drop it (handing its events back) when
+    /// `conn` closes.
+    async fn hold_spool_claim(&self, claim: sealant_telemetry::BacklogClaim, conn: &ConnHandle) {
+        *self
+            .held_spool_claim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(claim);
+        let held = self.held_spool_claim.clone();
+        let release = move || drop(held.lock().unwrap_or_else(|e| e.into_inner()).take());
+        conn.register_closer(ChannelId::new(HELD_SPOOL_CLAIM), Box::new(release.clone()))
+            .await;
+        // The connection's closers may have run before this one was registered.
+        if conn.closed.is_cancelled() {
+            release();
+        }
+    }
+
+    /// `events.ackSpooled`: the client stored what this connection's claim sent.
+    async fn ack_spooled(
+        &self,
+        rid: sealant_protocol::RequestId,
+        conn: &ConnHandle,
+    ) -> ControlResponse {
+        // Only the connection that holds the claim has its closer.
+        if conn
+            .take_closer(&ChannelId::new(HELD_SPOOL_CLAIM))
+            .await
+            .is_some()
+            && let Some(claim) = self
+                .held_spool_claim
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            claim.finish();
+        }
+        ControlResponse::accepted(rid)
     }
 
     /// The running session an `exec` names, whose marker it may carry.
@@ -1838,7 +1915,7 @@ impl Runtime {
                     .instrument(subscribe)
                     .await
                 {
-                    Ok(()) => {
+                    Ok(cursor) => {
                         // No inbound sink for attach: client keystrokes use writeStdin (the PTY is
                         // the input path). Register an eager closer so a connection drop detaches the
                         // session (the capture loop stops fanning out) — the same eager teardown path
@@ -1852,7 +1929,12 @@ impl Runtime {
                         .await;
                         ControlResponse::ok_with(
                             rid,
-                            CommandResult::StreamAttached(StreamAttached { channel_id }),
+                            CommandResult::StreamAttached(StreamAttached {
+                                channel_id,
+                                start_sequence: Some(cursor.start),
+                                first_available_sequence: Some(cursor.first),
+                                next_sequence: Some(cursor.next),
+                            }),
                         )
                     }
                     Err(error) => ControlResponse::error(rid, error),
@@ -1993,7 +2075,9 @@ impl Runtime {
                 conn.deregister_channel(&channel_id).await;
                 ControlResponse::accepted(rid)
             }
-            Command::EventsReplaySpooled => self.replay_spooled(rid, conn).await,
+            Command::EventsReplaySpooled => self.replay_spooled(rid, conn, false).await,
+            Command::EventsClaimSpooled => self.replay_spooled(rid, conn, true).await,
+            Command::EventsAckSpooled => self.ack_spooled(rid, conn).await,
 
             // Unreachable: handle_on_connection only routes the streaming commands here.
             other => ControlResponse::error(
@@ -2076,7 +2160,9 @@ impl ControlService for Runtime {
             | Command::CloseForward { .. }
             | Command::OpenSftp(_)
             | Command::CloseSftp { .. }
-            | Command::EventsReplaySpooled => self.dispatch_streaming(request, conn).await,
+            | Command::EventsReplaySpooled
+            | Command::EventsClaimSpooled
+            | Command::EventsAckSpooled => self.dispatch_streaming(request, conn).await,
             Command::Exec(args) if args.attach => self.dispatch_streaming(request, conn).await,
             _ => self.dispatch(request).await,
         }

@@ -38,7 +38,11 @@ import {
   type StreamFrame,
 } from "@sealant/runtime-protocol";
 
-import { Channel, type ChannelTransport } from "./channel.js";
+import {
+  Channel,
+  DEFAULT_MAX_CHANNEL_INBOUND_BYTES,
+  type ChannelTransport,
+} from "./channel.js";
 import { Drain } from "./drain.js";
 import {
   okResult,
@@ -53,8 +57,12 @@ import {
   type TraceInput,
 } from "./wire.js";
 
-export { Channel } from "./channel.js";
-export type { ChannelTransport, ChannelClose } from "./channel.js";
+export {
+  Channel,
+  ChannelOverflowError,
+  DEFAULT_MAX_CHANNEL_INBOUND_BYTES,
+} from "./channel.js";
+export type { ChannelTransport, ChannelClose, ChannelFrame, ChannelOptions } from "./channel.js";
 export { SealantError, type OpenForwardOptions, type TraceInput } from "./wire.js";
 
 type Pending = {
@@ -217,6 +225,13 @@ export interface ClientOptions {
    * {@link SealantClient.events} reads on past).
    */
   onEventsLagged?: (lagged: EventsLagged) => void;
+  /**
+   * The most bytes each channel holds unread (default {@link DEFAULT_MAX_CHANNEL_INBOUND_BYTES}).
+   * The client reads the connection whether or not anyone reads a channel, since responses and
+   * events share it, so a channel whose reader falls this far behind fails with
+   * {@link ChannelOverflowError} and the client asks sealantd to stop sending on it.
+   */
+  maxChannelInboundBytes?: number;
 }
 
 /** Options for {@link SealantClient.request}. */
@@ -234,6 +249,9 @@ export interface RequestOptions {
 
 /** The capability a daemon names when it honours `secretEnv` on exec and both session shapes. */
 export const SECRET_ENV_CAPABILITY = "process.secret-env.v1";
+
+/** The capability a daemon names when it takes `events.claimSpooled` and `events.ackSpooled`. */
+export const SPOOL_ACK_CAPABILITY = "events.spool-ack.v1";
 
 /** A connected, typed control client for one sealantd instance. */
 export class SealantClient {
@@ -260,7 +278,12 @@ export class SealantClient {
    * they are buffered here and flushed by {@link SealantClient.openChannel}. Bounded per channel;
    * cleared on connection close.
    */
-  #pendingFrames: Map<string, StreamFrame[]> = new Map();
+  #pendingFrames: Map<string, PendingFrames> = new Map();
+  /** How each opener's channel is closed on sealantd, for one that overflows. */
+  #closers: Map<string, CommandInit> = new Map();
+  /** Channels that overflowed: frames still in flight for them are dropped. */
+  #discarding: Set<string> = new Set();
+  #maxChannelInboundBytes: number;
   #transport: ChannelTransport;
   #drain: Drain;
   #traceContext: (() => TraceInput | undefined) | undefined;
@@ -278,6 +301,11 @@ export class SealantClient {
       "requestTimeoutMs",
     );
     this.#onEventsLagged = options.onEventsLagged;
+    const maxInbound = options.maxChannelInboundBytes ?? DEFAULT_MAX_CHANNEL_INBOUND_BYTES;
+    if (!(Number.isSafeInteger(maxInbound) && maxInbound > 0)) {
+      throw new RangeError(`maxChannelInboundBytes must be a positive integer, got ${maxInbound}`);
+    }
+    this.#maxChannelInboundBytes = maxInbound;
     this.#drain = new Drain(stream);
     // The transport every Channel uses to mux outbound frames back over this one connection.
     this.#transport = {
@@ -286,8 +314,15 @@ export class SealantClient {
         this.#sendStream(channelId, { case: "end", value: end ?? {} });
       },
       drained: () => this.#drain.wait(),
+      // The connection is shared: pausing it for one slow channel would hold back every other
+      // channel, the events and the responses its reader may be waiting on. Each channel's own
+      // cap bounds what it holds instead.
       inboundQueued: () => {},
-      release: (channelId) => this.#channels.delete(channelId),
+      release: (channelId) => {
+        this.#channels.delete(channelId);
+        this.#closers.delete(channelId);
+      },
+      overflowed: (channelId) => this.#stopOverflowed(channelId),
     };
     this.#attach(stream);
   }
@@ -354,6 +389,7 @@ export class SealantClient {
           maxQueuedEvents: options.maxQueuedEvents,
           requestTimeoutMs: options.requestTimeoutMs,
           onEventsLagged: options.onEventsLagged,
+          maxChannelInboundBytes: options.maxChannelInboundBytes,
         }),
         child,
       };
@@ -465,17 +501,39 @@ export class SealantClient {
    * can also call it directly when it already holds a channel id.
    */
   openChannel(channelId: string): Channel {
+    return this.#openChannel(channelId, undefined);
+  }
+
+  /** {@link openChannel}, noting how sealantd closes the channel should it overflow. */
+  #openChannel(channelId: string, close: CommandInit | undefined): Channel {
     const existing = this.#channels.get(channelId);
     if (existing) return existing;
-    const channel = new Channel(channelId, this.#transport);
+    const channel = new Channel(channelId, this.#transport, {
+      maxInboundBytes: this.#maxChannelInboundBytes,
+    });
     this.#channels.set(channelId, channel);
+    if (close) this.#closers.set(channelId, close);
     // Flush any frames that raced ahead of the response carrying this channel id.
     const pending = this.#pendingFrames.get(channelId);
     if (pending) {
       this.#pendingFrames.delete(channelId);
-      for (const frame of pending) this.#deliverFrame(channel, frame);
+      for (const frame of pending.frames) this.#deliverFrame(channel, frame);
+      if (pending.overflowed) channel.overflow();
     }
     return channel;
+  }
+
+  /** A channel overflowed: drop what is still in flight for it, and stop sealantd sending. */
+  #stopOverflowed(channelId: string): void {
+    const close = this.#closers.get(channelId);
+    this.#discarding.add(channelId);
+    // An exec-attach has no close: its `End` comes when the process exits.
+    if (!close || this.#closed) return;
+    // Nothing more comes for it once sealantd answers.
+    this.request(close).then(
+      () => this.#discarding.delete(channelId),
+      () => {},
+    );
   }
 
   async health(): Promise<HealthReport> {
@@ -655,7 +713,11 @@ export class SealantClient {
   /**
    * Attach to an existing PTY session as a multiplexed channel (interactive by default). Pass
    * `{ fromSequence }` to replay the durable journal (scrollback) before live output — data-frame
-   * `seq` values are then journal sequences, resumable across disconnects.
+   * `seq` values are then journal sequences, resumable across disconnects: read them with
+   * {@link Channel.frames}. `result.startSequence` is where the frames begin; one above the
+   * `fromSequence` asked for means the journal had rotated that output away
+   * (`result.firstAvailableSequence` is the oldest it held). A daemon before these fields leaves
+   * them unset.
    */
   async attachSession(
     sessionId: string,
@@ -677,7 +739,11 @@ export class SealantClient {
       ),
       "streamAttached",
     ) as StreamAttached;
-    return { result, channel: this.openChannel(result.channelId) };
+    const { channelId } = result;
+    return {
+      result,
+      channel: this.#openChannel(channelId, { case: "detachSession", value: { channelId } }),
+    };
   }
 
   /** Detach a previously attached session channel and tear down its local {@link Channel}. */
@@ -696,7 +762,11 @@ export class SealantClient {
       okResult(await this.request(openForwardCommand(options))),
       "forwardOpened",
     ) as ForwardOpened;
-    return { result, channel: this.openChannel(result.channelId) };
+    const { channelId } = result;
+    return {
+      result,
+      channel: this.#openChannel(channelId, { case: "closeForward", value: { channelId } }),
+    };
   }
 
   /** Close a forward channel and tear down its local {@link Channel}. */
@@ -723,7 +793,11 @@ export class SealantClient {
       ),
       "sftpOpened",
     ) as SftpOpened;
-    return { result, channel: this.openChannel(result.channelId) };
+    const { channelId } = result;
+    return {
+      result,
+      channel: this.#openChannel(channelId, { case: "closeSftp", value: { channelId } }),
+    };
   }
 
   /** Close an SFTP channel and tear down its local {@link Channel}. */
@@ -766,19 +840,58 @@ export class SealantClient {
   }
 
   /**
-   * Send this connection the events an earlier run of sealantd spooled and no client received,
-   * and resolve with how many were sent. They arrive through {@link SealantClient.events}, each
-   * before this resolves, and carry the earlier run's `runtimeId`. sealantd sends them once, to
-   * the first connection that asks: later calls, and calls on other connections, get 0. A
-   * connection that closes before they are all sent hands them back for the next ask, so a
-   * consumer may see some twice (events are unique by `eventId`). Iterate the events while this
-   * runs: the backlog can be larger than {@link ClientOptions.maxQueuedEvents}.
+   * Send this connection the spooled events no client received, and resolve with how many were
+   * sent: those an earlier run of sealantd spooled (carrying its `runtimeId`), then those this
+   * run spooled while no connection that asks for the spool was open. Asking makes this
+   * connection one: what sealantd broadcasts while it is open counts as delivered. They arrive through {@link SealantClient.events},
+   * each before this resolves. sealantd sends each once, to the first connection that asks:
+   * calls after it, and on other connections, get only what was missed since. A connection that
+   * closes before they are all sent hands them back for the next ask, so a consumer may see some
+   * twice (events are unique by `eventId`). Iterate the events while this runs: the backlog can
+   * be larger than {@link ClientOptions.maxQueuedEvents}.
+   *
+   * sealantd counts them delivered once they are written to the connection. A consumer that must
+   * store them first uses {@link SealantClient.claimSpooledEvents} instead.
    *
    * Needs a daemon whose capabilities name `events.spool-replay.v1`; an older one rejects it.
    */
   async replaySpooledEvents(options: RequestOptions = {}): Promise<number> {
+    return this.#spooled("eventsReplaySpooled", options);
+  }
+
+  /**
+   * {@link SealantClient.replaySpooledEvents}, except that sealantd keeps the events spooled,
+   * and sends them to no one else, until this connection calls
+   * {@link SealantClient.ackSpooledEvents}. Call that once they are stored. A connection that
+   * closes first hands them back whole, and the next client to claim them gets them again.
+   *
+   * Needs a daemon whose capabilities name {@link SPOOL_ACK_CAPABILITY}; an older one rejects it.
+   */
+  async claimSpooledEvents(options: RequestOptions = {}): Promise<number> {
+    return this.#spooled("eventsClaimSpooled", options);
+  }
+
+  /**
+   * The events this connection's {@link SealantClient.claimSpooledEvents} sent are stored:
+   * sealantd may delete them. A no-op when the connection holds none.
+   */
+  async ackSpooledEvents(options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "eventsAckSpooled", value: {} }, options));
+  }
+
+  async #spooled(
+    command: "eventsReplaySpooled" | "eventsClaimSpooled",
+    options: RequestOptions,
+  ): Promise<number> {
     const result = resultValue(
-      okResult(await this.request({ case: "eventsReplaySpooled", value: {} }, options)),
+      okResult(
+        await this.request(
+          command === "eventsClaimSpooled"
+            ? { case: "eventsClaimSpooled", value: {} }
+            : { case: "eventsReplaySpooled", value: {} },
+          options,
+        ),
+      ),
       "spooledEventsReplayed",
     ) as { events: bigint };
     return Number(result.events);
@@ -847,15 +960,34 @@ export class SealantClient {
 
   /** Demultiplex one inbound `ServerMessage::Stream` frame into its `Channel` by `channelId`. */
   #routeStream(frame: StreamFrame): void {
+    if (this.#discarding.has(frame.channelId)) {
+      if (frame.payload.case === "end") this.#discarding.delete(frame.channelId);
+      return;
+    }
     const channel = this.#channels.get(frame.channelId);
     if (!channel) {
-      // The channel id is not registered (yet): buffer bounded, flushed by openChannel. Frames
-      // beyond the bound (or for channels that are never opened) are dropped on close.
-      const pending = this.#pendingFrames.get(frame.channelId) ?? [];
-      if (pending.length < SealantClient.#MAX_PENDING_FRAMES) {
-        pending.push(frame);
-        this.#pendingFrames.set(frame.channelId, pending);
+      // The channel id is not registered (yet): buffer bounded, flushed by openChannel. Past the
+      // bound the channel opens failed with ChannelOverflowError; frames for channels that are
+      // never opened are dropped on close.
+      const pending = this.#pendingFrames.get(frame.channelId) ?? {
+        frames: [],
+        bytes: 0,
+        overflowed: false,
+      };
+      this.#pendingFrames.set(frame.channelId, pending);
+      if (pending.overflowed) return;
+      const bytes = frame.payload.case === "data" ? frame.payload.value.byteLength : 0;
+      if (
+        pending.frames.length >= SealantClient.#MAX_PENDING_FRAMES ||
+        pending.bytes + bytes > this.#maxChannelInboundBytes
+      ) {
+        pending.frames = [];
+        pending.bytes = 0;
+        pending.overflowed = true;
+        return;
       }
+      pending.frames.push(frame);
+      pending.bytes += bytes;
       return;
     }
     this.#deliverFrame(channel, frame);
@@ -864,7 +996,7 @@ export class SealantClient {
   #deliverFrame(channel: Channel, frame: StreamFrame): void {
     switch (frame.payload.case) {
       case "data":
-        channel.pushData(frame.payload.value);
+        channel.pushData(frame.payload.value, frame.seq);
         break;
       case "end":
         channel.pushEnd(frame.payload.value);
@@ -938,8 +1070,13 @@ export class SealantClient {
     }
     this.#channels.clear();
     this.#pendingFrames.clear();
+    this.#closers.clear();
+    this.#discarding.clear();
   }
 }
+
+/** Frames that arrived for a channel not yet opened, and whether more came than it may hold. */
+type PendingFrames = { frames: StreamFrame[]; bytes: number; overflowed: boolean };
 
 function connectOnce(socketPath: string): Promise<net.Socket> {
   return new Promise((resolve, reject) => {

@@ -16,7 +16,12 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { toJson } from "@bufbuild/protobuf";
 
-import { SealantClient, SealantError, openForwardConnection } from "@sealant/runtime-client";
+import {
+  SPOOL_ACK_CAPABILITY,
+  SealantClient,
+  SealantError,
+  openForwardConnection,
+} from "@sealant/runtime-client";
 import {
   ControlErrorCode,
   EventEnvelopeSchema,
@@ -297,6 +302,67 @@ test("a forward connection to nothing rejects with the daemon's error", { timeou
     conn.destroy();
     client.close();
     await waitExit(child);
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("an exit while no client is connected reaches the next client that claims it, until one acknowledges it", async () => {
+  const spoolDir = mkdtempSync(join(tmpdir(), "sealantd-e2e-claim-"));
+  const socketPath = uniqueSocket();
+  const { client: first, child } = await SealantClient.spawn({
+    binPath,
+    socketPath,
+    workspace: tmpdir(),
+    spoolDir,
+  });
+  try {
+    assert.ok((await first.getCapabilities()).supports.includes(SPOOL_ACK_CAPABILITY));
+    // The process outlives the connection: it exits while the control plane is away.
+    const { processId } = await first.exec({
+      executable: "/bin/sh",
+      args: ["-c", "sleep 0.3"],
+      background: true,
+    });
+    first.close();
+    await delay(800);
+
+    /** Claim on a fresh connection; return whether the exit came, and the client. */
+    const claim = async (): Promise<{ client: SealantClient; exited: boolean; sent: number }> => {
+      const client = await SealantClient.connect(socketPath);
+      let exited = false;
+      const reading = (async () => {
+        for await (const event of client.events()) {
+          if (event.payload.case === "processExited" && event.processId === processId) {
+            exited = true;
+          }
+        }
+      })();
+      const sent = await client.claimSpooledEvents();
+      // Each arrives before the answer; let the reader take the ones it has.
+      await delay(50);
+      void reading;
+      return { client, exited, sent };
+    };
+
+    // Written to this connection, never stored: it closes without acknowledging.
+    const dropped = await claim();
+    assert.ok(dropped.exited, "the exit no client received is sent");
+    dropped.client.close();
+    await delay(100);
+
+    const next = await claim();
+    assert.ok(next.exited, "and sent again, since nobody acknowledged it");
+    await next.client.ackSpooledEvents();
+    const after = await claim();
+    assert.equal(after.exited, false, "acknowledged, it is not sent again");
+    assert.equal(after.sent, 0);
+    after.client.close();
+    await next.client.shutdown(1000);
+    next.client.close();
+  } finally {
+    first.close();
+    await waitExit(child);
+    rmSync(spoolDir, { recursive: true, force: true });
     rmSync(socketPath, { force: true });
   }
 });

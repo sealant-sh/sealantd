@@ -1965,6 +1965,7 @@ dependencies = [
  "rustls-pemfile",
  "sealant-capture",
  "sealant-process",
+ "sealant-runtime-core",
  "serde",
  "serde_json",
  "sha2",

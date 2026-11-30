@@ -273,7 +273,9 @@ pub async fn handle_connection<S, R, W>(
                             Inbound::Request(request)
                                 if matches!(
                                     request.command,
-                                    Command::OpenForward(_) | Command::EventsReplaySpooled
+                                    Command::OpenForward(_)
+                                        | Command::EventsReplaySpooled
+                                        | Command::EventsClaimSpooled
                                 ) =>
                             {
                                 let (service, conn) = (service.clone(), conn.clone());
