@@ -12,5 +12,5 @@
 pub mod bus;
 pub mod recorder;
 
-pub use bus::{BacklogClaim, Correlation, EventBus, RETAINED_CRITICAL, Subscription};
+pub use bus::{BacklogClaim, Correlation, EventBus, RETAINED_CRITICAL, Sink, Subscription};
 pub use recorder::StreamRecorder;

@@ -91,8 +91,8 @@ plus a durable delivery mode in `sealant-telemetry`. 75 tests on linux/amd64.
   restart survival, disk-limit eviction.
 - **PIPE**: durable, spool-backed `EventBus` mode (optimistic broadcast-ack) — `publish` → bounded
   queue → delivery task spools (write-ahead) → broadcasts → periodic flush+ack. An ack reaches only
-  events a client connection received; **events no client received (an earlier run's, or this
-  run's while none was connected) stay spooled until a client replays them with
+  events broadcast while a connection that asks for the spool was open; **events no such client
+  took (an earlier run's, or this run's while none was connected) stay spooled until a client replays them with
   `events.replaySpooled`**, or claims them with `events.claimSpooled` and acknowledges them with
   `events.ackSpooled`. Priority backpressure: low/normal dropped with `telemetry.dropped` accounting,
   **critical delivered inline (never silently lost)**. Single-point sequencing retained.

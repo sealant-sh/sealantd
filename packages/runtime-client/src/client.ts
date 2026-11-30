@@ -842,7 +842,8 @@ export class SealantClient {
   /**
    * Send this connection the spooled events no client received, and resolve with how many were
    * sent: those an earlier run of sealantd spooled (carrying its `runtimeId`), then those this
-   * run spooled while no client was connected. They arrive through {@link SealantClient.events},
+   * run spooled while no connection that asks for the spool was open. Asking makes this
+   * connection one: what sealantd broadcasts while it is open counts as delivered. They arrive through {@link SealantClient.events},
    * each before this resolves. sealantd sends each once, to the first connection that asks:
    * calls after it, and on other connections, get only what was missed since. A connection that
    * closes before they are all sent hands them back for the next ask, so a consumer may see some

@@ -7,9 +7,10 @@
 //! - **Direct** (default, used by unit tests): `publish` broadcasts immediately.
 //! - **Durable**: `publish` hands the event to a bounded queue; a delivery task spools each event
 //!   (write-ahead durability), broadcasts it, and periodically flushes + acks the spool. An event
-//!   counts as delivered, and an ack may delete it, only when a client subscription
-//!   ([`EventBus::client_subscription`]) was open to receive it. One broadcast while none was
-//!   stops acks short of it until a claim has sent it ([`EventBus::claim_backlog`]). On startup
+//!   counts as delivered, and an ack may delete it, only when a sink ([`EventBus::sink`]: a client
+//!   that takes the spool's events, not one that only watches) was connected to receive it. One
+//!   broadcast while none was stops acks short of it until a claim has sent it
+//!   ([`EventBus::claim_backlog`]). On startup
 //!   the task holds the events an earlier run spooled and never acked (the backlog) the same way:
 //!   acks wait until a claim has sent them. The spool's disk limit still evicts the oldest, so a
 //!   workspace no client ever reads cannot fill its disk. Under queue pressure, low/normal events
@@ -141,9 +142,9 @@ enum Backlog {
     Claimed,
 }
 
-/// The sequences of this run's events that were spooled while no client subscription was open
-/// to receive them, oldest and newest. Events between them that a client did receive are sent
-/// again by a claim; a client tells them apart by `eventId`.
+/// The sequences of this run's events that were spooled while no sink was connected to receive
+/// them, oldest and newest. Events between them that a sink did receive are sent again by a
+/// claim; a client tells them apart by `eventId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Missed {
     first: u64,
@@ -178,7 +179,7 @@ struct Durable {
     submit_tx: mpsc::Sender<EventEnvelope>,
     rx_holder: Mutex<Option<mpsc::Receiver<EventEnvelope>>>,
     spool: Arc<Mutex<Spool>>,
-    /// One past the highest sequence delivered: received by a client, or sent by a claim. 0 when
+    /// One past the highest sequence delivered: broadcast to a sink, or sent by a claim. 0 when
     /// none was.
     delivered_end: AtomicU64,
     flush_interval: Duration,
@@ -220,8 +221,8 @@ pub struct EventBus {
     delivery: Delivery,
     sender: broadcast::Sender<EventEnvelope>,
     retained: Arc<Mutex<Retained>>,
-    /// Client subscriptions open now ([`EventBus::client_subscription`]).
-    clients: Arc<AtomicUsize>,
+    /// Sinks connected now ([`EventBus::sink`]).
+    sinks: Arc<AtomicUsize>,
 }
 
 impl EventBus {
@@ -244,7 +245,7 @@ impl EventBus {
             delivery: Delivery::Direct,
             sender,
             retained: Arc::default(),
-            clients: Arc::default(),
+            sinks: Arc::default(),
         }
     }
 
@@ -284,7 +285,7 @@ impl EventBus {
             })),
             sender,
             retained: Arc::default(),
-            clients: Arc::default(),
+            sinks: Arc::default(),
         }
     }
 
@@ -320,7 +321,7 @@ impl EventBus {
                 },
                 _ = flush.tick() => {
                     {
-                        // Only what a client received, or a claim sent, may go.
+                        // Only what a sink received, or a claim sent, may go.
                         let ack = durable.ack_point();
                         let mut spool = lock(&durable.spool);
                         let _ = spool.flush();
@@ -375,8 +376,8 @@ impl EventBus {
     }
 
     /// Take the spooled events no client has received, to send them to one client: those an
-    /// earlier run spooled and never acked, then those of this run spooled while no client
-    /// subscription was open. `None` when there are none, another claim is out, or the bus is not
+    /// earlier run spooled and never acked, then those of this run spooled while no sink was
+    /// connected. `None` when there are none, another claim is out, or the bus is not
     /// durable. Dropping the claim before [`BacklogClaim::finish`] hands every event back for the
     /// next claim; the spool keeps them (no ack deletes them) until one finishes. A caller that
     /// must know the client stored them first holds the claim until the client says so.
@@ -483,13 +484,13 @@ impl EventBus {
                 .delivered_end
                 .fetch_max(seq.saturating_add(1), Ordering::Relaxed);
         } else if spooled {
-            // No client got it: no ack may delete it until a claim sends it.
+            // No sink got it: no ack may delete it until a claim sends it.
             lock(&durable.replay).miss(seq);
         }
     }
 
     /// Send `env` to every subscriber, keeping it for a lagging [`Subscription`] if it is critical.
-    /// Returns whether a client subscription was open to receive it.
+    /// Returns whether a sink was connected to receive it.
     fn broadcast(&self, env: EventEnvelope) -> bool {
         let mut retained = lock(&self.retained);
         let position = retained.next;
@@ -502,8 +503,7 @@ impl EventBus {
             }
             retained.critical.push_back((position, env.clone()));
         }
-        // Read under the lock a client subscription opens under, so one open now gets `env`.
-        let delivered = self.clients.load(Ordering::SeqCst) > 0;
+        let delivered = self.sinks.load(Ordering::SeqCst) > 0;
         let _ = self.sender.send(env);
         delivered
     }
@@ -674,31 +674,26 @@ impl EventBus {
     /// Subscribe to the event stream, with word of every gap and the critical events in it.
     #[must_use]
     pub fn subscription(&self) -> Subscription {
-        self.open_subscription(false)
-    }
-
-    /// [`EventBus::subscription`] for a client connection: while it is open, an event the bus
-    /// broadcasts counts as delivered, and an ack may delete it from the spool. Every event
-    /// broadcast while no client subscription is open stays spooled for [`EventBus::claim_backlog`].
-    #[must_use]
-    pub fn client_subscription(&self) -> Subscription {
-        self.open_subscription(true)
-    }
-
-    fn open_subscription(&self, client: bool) -> Subscription {
         let retained = lock(&self.retained);
-        let client = client.then(|| {
-            self.clients.fetch_add(1, Ordering::SeqCst);
-            ClientGuard(self.clients.clone())
-        });
         Subscription {
-            _client: client,
             rx: self.sender.subscribe(),
             retained: self.retained.clone(),
             position: retained.next,
             last_sequence: None,
             resend: VecDeque::new(),
         }
+    }
+
+    /// Count a subscriber as a sink while the returned guard is held: a client that takes
+    /// responsibility for the spool's events (it asks for them), as opposed to one that only
+    /// watches. While one is held, an event the bus broadcasts counts as delivered, and an ack may
+    /// delete it; one broadcast while none is stays spooled for [`EventBus::claim_backlog`]. Take
+    /// it before the claim, on a connection whose subscription is already open, so nothing
+    /// falls between the two.
+    #[must_use]
+    pub fn sink(&self) -> Sink {
+        self.sinks.fetch_add(1, Ordering::SeqCst);
+        Sink(self.sinks.clone())
     }
 
     /// Total events published since startup.
@@ -758,9 +753,6 @@ impl EventBus {
 /// critical events it missed that the bus still keeps ([`RETAINED_CRITICAL`]).
 #[derive(Debug)]
 pub struct Subscription {
-    /// Declared first, so it drops before `rx`: a broadcast that counts this subscription still
-    /// finds its receiver.
-    _client: Option<ClientGuard>,
     rx: broadcast::Receiver<EventEnvelope>,
     retained: Arc<Mutex<Retained>>,
     /// The broadcast position of the next event `rx` yields.
@@ -770,11 +762,12 @@ pub struct Subscription {
     resend: VecDeque<EventEnvelope>,
 }
 
-/// Counts one open client subscription ([`EventBus::client_subscription`]).
+/// One connected sink ([`EventBus::sink`]): while it is held, what the bus broadcasts counts as
+/// delivered.
 #[derive(Debug)]
-struct ClientGuard(Arc<AtomicUsize>);
+pub struct Sink(Arc<AtomicUsize>);
 
-impl Drop for ClientGuard {
+impl Drop for Sink {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -1090,11 +1083,10 @@ mod tests {
         .unwrap_or_else(|_| panic!("expected {count} segments, found {}", segments(dir)));
     }
 
-    /// A control plane that is down: events broadcast while no client subscription is open stay
-    /// spooled, however many flush ticks pass and whatever a later client receives, until a claim
-    /// sends them.
+    /// A control plane that is down: events broadcast while no sink is connected stay spooled,
+    /// however many flush ticks pass and whatever a later sink receives, until a claim sends them.
     #[tokio::test]
-    async fn an_event_no_client_received_stays_spooled_until_a_claim_sends_it() {
+    async fn an_event_no_sink_received_stays_spooled_until_a_claim_sends_it() {
         let dir = tempfile::tempdir().expect("tmp");
         let rt = new_runtime_id();
         let bus = Arc::new(EventBus::durable(
@@ -1106,7 +1098,7 @@ mod tests {
             tiny_spool(dir.path().into()),
             Duration::from_millis(5),
         ));
-        // The daemon's own subscribers (the boot supervisor, the recorders) are no client.
+        // A subscriber that only watches (the boot supervisor, an observer) is no sink.
         let mut internal = bus.subscription();
         bus.start_delivery();
         let missed: Vec<_> = (0..3).map(|_| publish(&bus, exited())).collect();
@@ -1114,10 +1106,11 @@ mod tests {
             assert_eq!(&event(next(&mut internal).await).event_id, id);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(segments(dir.path()), 3, "no ack deletes what no client got");
+        assert_eq!(segments(dir.path()), 3, "no ack deletes what no sink got");
 
-        // A client comes back and receives the next event: that acks nothing it did not get.
-        let mut client = bus.client_subscription();
+        // A sink comes back and receives the next event: that acks nothing it did not get.
+        let mut client = bus.subscription();
+        let _sink = bus.sink();
         let live = publish(&bus, exited());
         assert_eq!(event(next(&mut client).await).event_id, live);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1144,7 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn events_a_client_received_are_acked() {
+    async fn events_a_sink_received_are_acked() {
         let dir = tempfile::tempdir().expect("tmp");
         let rt = new_runtime_id();
         let bus = Arc::new(EventBus::durable(
@@ -1155,7 +1148,8 @@ mod tests {
             tiny_spool(dir.path().into()),
             Duration::from_millis(5),
         ));
-        let mut client = bus.client_subscription();
+        let mut client = bus.subscription();
+        let _sink = bus.sink();
         bus.start_delivery();
         for _ in 0..3 {
             let id = publish(&bus, exited());

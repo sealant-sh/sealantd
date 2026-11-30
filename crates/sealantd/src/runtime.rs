@@ -54,7 +54,7 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   ([`sealant_telemetry::Subscription`]).
 /// - `events.spool-replay.v1`: `events.replaySpooled` sends what an earlier run spooled and no
 ///   client received ([`sealant_telemetry::EventBus::claim_backlog`]), and what this run spooled
-///   while no client was connected.
+///   while no connection that asks for the spool was open.
 /// - `events.spool-ack.v1`: `events.claimSpooled` sends the same, and keeps it spooled until the
 ///   connection sends `events.ackSpooled`; one that closes first hands it back.
 /// - `sftp.user`: `openSftp` takes a `user` too: the `sftp-server` runs as them, admitted as for
@@ -79,6 +79,10 @@ pub const SUPPORTS: &[&str] = &[
 /// The closer key under which a connection holds an `events.claimSpooled` claim. Channel ids
 /// the daemon mints never take it.
 const HELD_SPOOL_CLAIM: &str = "spool-claim";
+
+/// The closer key under which a connection that asked for the spool holds its
+/// [`sealant_telemetry::Sink`].
+const SPOOL_SINK: &str = "spool-sink";
 
 /// The environment entry a test marks its processes with, to narrow a sweep to them.
 pub const SWEEP_MARK_ENV: &str = "SEALANTD_SWEEP_MARK";
@@ -1689,6 +1693,18 @@ impl Runtime {
                 CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events }),
             )
         };
+        // A connection that asks for the spool takes its events from now on: what is broadcast
+        // while it is connected counts as delivered. One that only watches never does.
+        let sink = self.bus.sink();
+        conn.register_closer(ChannelId::new(SPOOL_SINK), Box::new(move || drop(sink)))
+            .await;
+        // The connection's closers may have run before this one was registered: a sink left
+        // behind would count every later event delivered.
+        if conn.closed.is_cancelled()
+            && let Some(release) = conn.take_closer(&ChannelId::new(SPOOL_SINK)).await
+        {
+            release();
+        }
         let Some(mut claim) = self.bus.claim_backlog() else {
             return replayed(0);
         };
@@ -2155,7 +2171,7 @@ impl ControlService for Runtime {
     type Events = ControlEvents;
 
     fn subscribe_events(&self) -> ControlEvents {
-        ControlEvents(self.bus.client_subscription())
+        ControlEvents(self.bus.subscription())
     }
 
     fn max_frame_bytes(&self) -> u32 {
