@@ -50,8 +50,10 @@ impl Drop for WatcherHandle {
 }
 
 /// How many backend events wait for the worker at most. Past it the backend's callback drops
-/// them rather than block the backend thread, and the worker rescans once it has caught up.
-pub(crate) const EVENT_QUEUE_BOUND: usize = 8192;
+/// them rather than block the backend thread, and the worker rescans once it has caught up. As
+/// large as sealant-capture's: an install burst queues far faster than the worker hashes, and a
+/// rescan walks and hashes the whole tree.
+pub(crate) const EVENT_QUEUE_BOUND: usize = 1 << 20;
 
 /// The execution an event belongs to, read when the backend delivered it: the worker can publish
 /// it later, after a short-lived exec has already ended.

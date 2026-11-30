@@ -31,8 +31,12 @@ use crate::index::{
 };
 use crate::longpath;
 
-/// How many backend events wait for the watcher thread at most ([`lossy_channel`]).
-const EVENT_QUEUE_BOUND: usize = 8192;
+/// How many backend events wait for the watcher thread at most, by default
+/// ([`WatchPolicy::queue_events`]). An install burst queues far faster than the thread registers
+/// watches: 300 packages under `node_modules` peaked between 16Ki and 64Ki queued events, so
+/// this leaves room for installs a hundred times that. At roughly 250 bytes an event, a thread
+/// that stops altogether holds at most about 256 MiB, where an unbounded queue held all of them.
+pub const EVENT_QUEUE_BOUND: usize = 1 << 20;
 
 /// The `fs.inotify.max_user_watches` sysctl.
 pub const MAX_USER_WATCHES: &str = "/proc/sys/fs/inotify/max_user_watches";
@@ -50,6 +54,9 @@ pub struct WatchPolicy {
     pub budget: Option<usize>,
     /// Try to raise the sysctl when the budget does not fit; never fails, only logs.
     pub raise_limit: bool,
+    /// How many backend events wait for the watcher thread at most. Past it they are dropped
+    /// rather than block the backend, and the class polls, as for `IN_Q_OVERFLOW`.
+    pub queue_events: usize,
 }
 
 impl Default for WatchPolicy {
@@ -58,6 +65,7 @@ impl Default for WatchPolicy {
             enabled: true,
             budget: None,
             raise_limit: false,
+            queue_events: EVENT_QUEUE_BOUND,
         }
     }
 }
@@ -727,7 +735,7 @@ pub fn start(
     let watcher_slot: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
     // Bounded: the callback never blocks the backend thread. Events it drops while the worker is
     // behind are reported as an overflow once the worker has caught up, as `IN_Q_OVERFLOW` is.
-    let (tx, rx) = lossy_channel::<notify::Event>(EVENT_QUEUE_BOUND, "capture watch");
+    let (tx, rx) = lossy_channel::<notify::Event>(spec.policy.queue_events, "capture watch");
     let mut watcher =
         notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
             Ok(event) => tx.offer(event),
@@ -1209,8 +1217,10 @@ mod tests {
         let (release, held) = mpsc::channel::<()>();
         let held = Mutex::new(Some(held));
         let (tx, rx) = mpsc::channel();
+        let mut s = spec(&root, None);
+        s.policy.queue_events = 1024;
         let started = start(
-            &spec(&root, None),
+            &s,
             Arc::new(move |s| {
                 // The first signal holds the thread until the burst is in.
                 if let Some(held) = held.lock().unwrap().take() {
@@ -1223,7 +1233,7 @@ mod tests {
         assert_eq!(started.small, Mode::Watched);
         fs::write(root.join("src/first.rs"), b"x").unwrap();
         // Each write raises at least a create and a modify: twice the queue's room and more.
-        for i in 0..EVENT_QUEUE_BOUND {
+        for i in 0..1024 {
             fs::write(root.join(format!("src/f{i}.rs")), b"x").unwrap();
         }
         release.send(()).unwrap();
