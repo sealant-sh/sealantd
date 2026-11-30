@@ -21,11 +21,13 @@ use crate::boot::dotfiles::{self, BootstrapMode, Home, PendingBootstrap};
 /// The HTTP username a clone uses when the request names none.
 const DEFAULT_HTTP_USERNAME: &str = "x-access-token";
 
-/// Apply `args`; start the bootstraps as one managed process of the user.
-pub(crate) async fn apply(
+/// Apply `args`; start the bootstraps as one managed process of the user, tracked by `track` as
+/// [`ProcessRuntime::exec_tracked`] says.
+pub(crate) async fn apply<R: FnOnce() + Send + 'static>(
     processes: &ProcessRuntime,
     args: Box<DotfilesApplyArgs>,
     request_id: RequestId,
+    track: impl FnOnce() -> R,
 ) -> Result<DotfilesApplied, ControlError> {
     let args = *args;
     let run_as = RunAs::resolve(&args.user, &processes.config.people)
@@ -82,7 +84,7 @@ pub(crate) async fn apply(
     );
     let bootstrap = match bootstrap_script(&pending) {
         None => None,
-        Some(script) => Some(processes.exec(
+        Some(script) => Some(processes.exec_tracked(
             ExecArgs {
                 execution_id: args.execution_id,
                 session_id: None,
@@ -101,6 +103,8 @@ pub(crate) async fn apply(
             },
             Some(request_id),
             None,
+            None,
+            track,
         )?),
     };
     Ok(DotfilesApplied {

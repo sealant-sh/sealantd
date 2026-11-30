@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use sealant_control::{ConnHandle, ControlService, EventSubscription};
 use sealant_eventlog::{FsyncPolicy, Spool, SpoolConfig};
 use sealant_fs::snapshot::SnapshotConfig;
-use sealant_fs::{FilesystemConfig, FilesystemRuntime};
+use sealant_fs::{ActiveExecutions, FilesystemConfig, FilesystemRuntime};
 use sealant_network::owner::refusal_error;
 use sealant_network::{ForwardOwner, ForwardRuntime, NetworkConfig, NetworkRuntime};
-use sealant_process::{ProcessRegistry, ProcessRuntime, SftpRuntime};
+use sealant_process::{AttachSink, ProcessRegistry, ProcessRuntime, SftpRuntime};
 use sealant_protocol::{
     Capabilities, Command, CommandResult, Confidence, ControlError, ControlRequest,
     ControlResponse, EventEnvelope, EventPayload, ExecutionId, Feature, FeatureMatrix,
@@ -192,6 +192,9 @@ fn build_bus(
 }
 
 /// The composed runtime. Shared via `Arc` and used as the control service.
+/// How long an exec or session still counts as running after it ends, for filesystem attribution.
+const EXECUTION_HOLD_LINGER: Duration = Duration::from_millis(250);
+
 #[derive(Debug)]
 pub struct Runtime {
     config: Arc<RuntimeConfig>,
@@ -202,9 +205,9 @@ pub struct Runtime {
     processes: ProcessRuntime,
     sessions: SessionRuntime,
     filesystem: Arc<FilesystemRuntime>,
-    /// The live execution association stamped onto filesystem events; updated as executions and
-    /// runs start/stop so a run's edits correlate to that run.
-    fs_execution: sealant_fs::SharedExecution,
+    /// The executions running now, which decide the execution a filesystem event names: execs,
+    /// sessions and started executions enter it once admitted and leave it when they end.
+    fs_execution: Arc<ActiveExecutions>,
     network: Arc<NetworkRuntime>,
     forwards: Arc<ForwardRuntime>,
     sftp: Arc<SftpRuntime>,
@@ -310,8 +313,7 @@ impl Runtime {
             extra_env: extra_env.clone(),
             redactor: redactor.clone(),
         };
-        let fs_execution: sealant_fs::SharedExecution =
-            Arc::new(Mutex::new(config.default_execution_id.clone()));
+        let fs_execution = ActiveExecutions::new(config.default_execution_id.clone());
         let filesystem = Arc::new(FilesystemRuntime::new(
             bus.clone(),
             FilesystemConfig {
@@ -1405,19 +1407,27 @@ impl Runtime {
             }
             Command::ExecutionStart(args) => {
                 self.status.inc_executions();
-                self.note_execution(args.execution_id.as_ref());
+                if let Some(id) = args.execution_id {
+                    self.fs_execution.start(id);
+                }
                 ControlResponse::accepted(rid)
             }
             Command::ExecutionStop { execution_id } => {
                 self.stop_execution(&execution_id);
-                self.clear_execution(&execution_id);
+                self.fs_execution.stop(&execution_id);
                 self.status.dec_executions();
                 ControlResponse::accepted(rid)
             }
             Command::Exec(args) => {
-                self.note_execution(args.execution_id.as_ref());
+                let execution_id = args.execution_id.clone();
                 let session = self.session_mark(&args);
-                match self.processes.exec(args, Some(rid.clone()), session) {
+                match self.processes.exec_tracked(
+                    args,
+                    Some(rid.clone()),
+                    session,
+                    None,
+                    self.track_execution(execution_id),
+                ) {
                     Ok(accepted) => {
                         ControlResponse::ok_with(rid, CommandResult::ExecAccepted(accepted))
                     }
@@ -1478,8 +1488,11 @@ impl Runtime {
                 ControlResponse::ok_with(rid, CommandResult::SessionList(self.sessions.list()))
             }
             Command::OpenSession(args) => {
-                self.note_execution(args.execution_id.as_ref());
-                match self.sessions.open(args) {
+                let execution_id = args.execution_id.clone();
+                match self
+                    .sessions
+                    .open_tracked(args, self.track_execution(execution_id))
+                {
                     Ok(opened) => {
                         ControlResponse::ok_with(rid, CommandResult::SessionOpened(opened))
                     }
@@ -1602,8 +1615,18 @@ impl Runtime {
                 }
             },
             Command::DotfilesApply(args) => {
-                self.note_execution(args.execution_id.as_ref());
-                match crate::dotfiles_verb::apply(&self.processes, args, rid.clone()).await {
+                let execution_id = args.execution_id.clone();
+                // The archives unpack during the call; its bootstrap runs on as a process.
+                let unpacking = execution_id.clone().map(|id| self.fs_execution.hold(id));
+                let applied = crate::dotfiles_verb::apply(
+                    &self.processes,
+                    args,
+                    rid.clone(),
+                    self.track_execution(execution_id),
+                )
+                .await;
+                drop(unpacking);
+                match applied {
                     Ok(applied) => {
                         ControlResponse::ok_with(rid, CommandResult::DotfilesApplied(applied))
                     }
@@ -1695,19 +1718,25 @@ impl Runtime {
         (!*session.exit_watch().borrow()).then(|| session.mark())
     }
 
-    /// Note that work is running under `execution_id`: filesystem events observed from now on are
-    /// stamped with it (last-started wins; workspaces run one harness/run at a time in practice).
-    fn note_execution(&self, execution_id: Option<&ExecutionId>) {
-        if let Some(id) = execution_id {
-            *self.fs_execution.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
-        }
-    }
-
-    /// The execution stopped; fall back to the configured default association.
-    fn clear_execution(&self, execution_id: &ExecutionId) {
-        let mut guard = self.fs_execution.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref() == Some(execution_id) {
-            (*guard).clone_from(&self.config.default_execution_id);
+    /// The `track` of an exec or session under `execution_id`: called once it is admitted, just
+    /// before its process is spawned, it holds the execution in the running set; the release it
+    /// returns, called when the process finishes, lets it go a linger later. While it is the only
+    /// execution running, filesystem events name it.
+    fn track_execution(
+        &self,
+        execution_id: Option<ExecutionId>,
+    ) -> impl FnOnce() -> Box<dyn FnOnce() + Send> + use<> {
+        let active = self.fs_execution.clone();
+        move || {
+            let hold = execution_id.map(|id| active.hold(id));
+            Box::new(move || {
+                let Some(hold) = hold else { return };
+                tokio::spawn(async move {
+                    // A write just before the end can reach the watcher just after it.
+                    tokio::time::sleep(EXECUTION_HOLD_LINGER).await;
+                    drop(hold);
+                });
+            })
         }
     }
 
@@ -1753,15 +1782,15 @@ impl Runtime {
             // §1.A exec-attach — run a non-PTY process and bind its stdout/stderr to a fresh
             // reliable channel (VSCode's non-PTY bootstrap reads its output losslessly here).
             Command::Exec(args) => {
-                self.note_execution(args.execution_id.as_ref());
+                let execution_id = args.execution_id.clone();
                 let channel_id = self.idgen.channel_id();
                 let session = self.session_mark(&args);
-                match self.processes.exec_attached(
+                match self.processes.exec_tracked(
                     args,
                     Some(rid.clone()),
                     session,
-                    channel_id.clone(),
-                    conn.out_tx.clone(),
+                    Some(AttachSink::new(channel_id.clone(), conn.out_tx.clone())),
+                    self.track_execution(execution_id),
                 ) {
                     Ok(accepted) => {
                         // Eager closer: a connection drop kills the attached process group (so a
@@ -2061,5 +2090,186 @@ impl ControlService for Runtime {
 
     fn max_frame_bytes(&self) -> u32 {
         self.config.limits.max_frame_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sealant_protocol::{
+        ExecArgs, OpenSessionArgs, RequestId, ResponseOutcome, SessionId, SessionMode,
+    };
+    use sealant_runtime_core::new_runtime_id;
+    use tokio::sync::broadcast::Receiver;
+
+    fn exec(execution_id: &str, executable: &str) -> Command {
+        Command::Exec(ExecArgs {
+            user: None,
+            execution_id: Some(ExecutionId::new(execution_id.to_owned())),
+            session_id: None,
+            executable: executable.to_owned(),
+            args: vec!["30".to_owned()],
+            cwd: None,
+            env: vec![],
+            secret_env: vec![],
+            stdin: false,
+            attach: false,
+            timeout_millis: None,
+            background: false,
+            capture: None,
+            graceful_signal: None,
+        })
+    }
+
+    async fn send(runtime: &Runtime, command: Command) -> ResponseOutcome {
+        runtime
+            .dispatch(ControlRequest::new(RequestId::new("r"), command))
+            .await
+            .outcome
+    }
+
+    async fn start_sleep(runtime: &Runtime, execution_id: &str) -> ProcessId {
+        match send(runtime, exec(execution_id, "/bin/sleep")).await {
+            ResponseOutcome::Ok {
+                result: Some(CommandResult::ExecAccepted(accepted)),
+            } => accepted.process_id,
+            other => panic!("exec: {other:?}"),
+        }
+    }
+
+    /// Kill a process the test started and wait until it no longer counts as running.
+    async fn end(runtime: &Runtime, process_id: ProcessId) {
+        let finished = runtime
+            .processes
+            .registry
+            .get(&process_id)
+            .map(|entry| entry.finished_watch());
+        let _ = send(runtime, Command::KillProcess { process_id }).await;
+        if let Some(mut finished) = finished {
+            let _ = tokio::time::timeout(Duration::from_secs(5), finished.wait_for(|f| *f)).await;
+        }
+        // The hold drops on its own task, a linger after the process finishes.
+        tokio::time::sleep(EXECUTION_HOLD_LINGER + Duration::from_millis(100)).await;
+    }
+
+    /// Write `name` in the workspace and return what its `file.changed` names.
+    async fn change(
+        rx: &mut Receiver<EventEnvelope>,
+        root: &std::path::Path,
+        name: &str,
+    ) -> (Option<String>, Confidence) {
+        std::fs::write(root.join(name), name).expect("write");
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a file event")
+                .expect("event");
+            if let EventPayload::FileChange(c) = &env.payload
+                && c.path == name
+            {
+                return (
+                    env.execution_id.map(|id| id.as_str().to_owned()),
+                    env.confidence,
+                );
+            }
+        }
+    }
+
+    /// A file change names the one execution running; a refused exec changes nothing; while two
+    /// run at once (an exec or a session), a change names neither; when one ends, the other owns
+    /// changes again, and when none runs they name none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_changes_name_an_execution_only_while_it_runs_alone() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().to_path_buf();
+        let mut config = RuntimeConfig::new(new_runtime_id());
+        config.workspace_root.clone_from(&root);
+        config.watch_filesystem = true;
+        config.session_journal_dir = Some(tmp.path().join(".journal"));
+        let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(2_000)));
+        runtime.mark_healthy();
+        let mut rx = runtime.bus.subscribe();
+        runtime.start_filesystem();
+        let run = Some("run-a".to_owned());
+
+        let run_a = start_sleep(&runtime, "run-a").await;
+        assert_eq!(
+            change(&mut rx, &root, "alone.txt").await,
+            (run.clone(), Confidence::Observed)
+        );
+
+        // A second exec that never starts is never running.
+        assert!(matches!(
+            send(&runtime, exec("run-b", "/nonexistent/sleep")).await,
+            ResponseOutcome::Error { .. }
+        ));
+        assert_eq!(
+            change(&mut rx, &root, "after-refused.txt").await,
+            (run.clone(), Confidence::Observed)
+        );
+
+        let run_b = start_sleep(&runtime, "run-b").await;
+        assert_eq!(
+            change(&mut rx, &root, "two-execs.txt").await,
+            (None, Confidence::Unknown)
+        );
+        end(&runtime, run_b).await;
+        assert_eq!(
+            change(&mut rx, &root, "b-ended.txt").await,
+            (run.clone(), Confidence::Observed)
+        );
+
+        let opened = send(
+            &runtime,
+            Command::OpenSession(OpenSessionArgs {
+                user: None,
+                execution_id: Some(ExecutionId::new("shell".to_owned())),
+                shell: Some("/bin/sleep".to_owned()),
+                args: vec!["30".to_owned()],
+                cwd: None,
+                env: vec![],
+                secret_env: vec![],
+                cols: 80,
+                rows: 24,
+                term: None,
+                mode: SessionMode::Pipe,
+            }),
+        )
+        .await;
+        let session: SessionId = match opened {
+            ResponseOutcome::Ok {
+                result: Some(CommandResult::SessionOpened(opened)),
+            } => opened.session_id,
+            other => panic!("open session: {other:?}"),
+        };
+        assert_eq!(
+            change(&mut rx, &root, "exec-and-session.txt").await,
+            (None, Confidence::Unknown)
+        );
+        let mut exited = runtime
+            .sessions
+            .registry
+            .get(&session)
+            .expect("session")
+            .exit_watch();
+        let _ = send(
+            &runtime,
+            Command::CloseSession {
+                session_id: session,
+            },
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|e| *e)).await;
+        tokio::time::sleep(EXECUTION_HOLD_LINGER + Duration::from_millis(100)).await;
+        assert_eq!(
+            change(&mut rx, &root, "session-ended.txt").await,
+            (run.clone(), Confidence::Observed)
+        );
+
+        end(&runtime, run_a).await;
+        assert_eq!(
+            change(&mut rx, &root, "none-running.txt").await,
+            (None, Confidence::Observed)
+        );
     }
 }

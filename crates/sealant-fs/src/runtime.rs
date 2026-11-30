@@ -4,19 +4,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use sealant_protocol::{
-    CaptureMethod, Confidence, EventPayload, ExecutionId, FileChangeKind, FileDiffAvailable,
+    CaptureMethod, Confidence, EventPayload, FileChangeKind, FileDiffAvailable,
     FileSnapshotCompleted,
 };
 use sealant_telemetry::{Correlation, EventBus};
 
+use crate::attribution::ActiveExecutions;
 use crate::diff::diff;
 use crate::snapshot::{Snapshot, SnapshotConfig, snapshot};
 use crate::watcher::{WatchContext, WatcherHandle, build_watcher};
-
-/// A shared, updatable execution association. File events are stamped with whatever execution is
-/// active when they fire (the composition root updates this as executions/runs start and stop),
-/// so a run's edits correlate to that run rather than to a boot-frozen default.
-pub type SharedExecution = Arc<Mutex<Option<ExecutionId>>>;
 
 /// Filesystem telemetry configuration.
 #[derive(Debug, Clone)]
@@ -25,8 +21,9 @@ pub struct FilesystemConfig {
     pub root: PathBuf,
     /// Snapshot/ignore configuration.
     pub snapshot: SnapshotConfig,
-    /// Execution to correlate events with (live handle, updated by the composition root).
-    pub execution: SharedExecution,
+    /// The executions running now, which decide the execution each event names (the
+    /// composition root updates it as execs, sessions and executions start and end).
+    pub execution: Arc<ActiveExecutions>,
 }
 
 /// Owns the baseline snapshot and the live watcher; produces a final diff on `finalize`.
@@ -58,13 +55,7 @@ impl FilesystemRuntime {
     }
 
     fn correlation(&self) -> Correlation {
-        let execution = self
-            .config
-            .execution
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        Correlation::new().execution(execution)
+        Correlation::new().execution(self.config.execution.attribution().0)
     }
 
     /// Take the baseline snapshot and start the live watcher.
@@ -147,7 +138,7 @@ impl FilesystemRuntime {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use sealant_protocol::EventEnvelope;
+    use sealant_protocol::{EventEnvelope, ExecutionId};
     use sealant_runtime_core::{Clock, IdGenerator, new_runtime_id};
     use std::time::Duration;
     use tokio::sync::broadcast::Receiver;
@@ -186,7 +177,7 @@ mod tests {
             FilesystemConfig {
                 root: root.clone(),
                 snapshot: SnapshotConfig::default(),
-                execution: Arc::new(Mutex::new(None)),
+                execution: ActiveExecutions::new(None),
             },
         );
         fs.start().expect("start watcher");
@@ -227,7 +218,8 @@ mod tests {
         std::fs::create_dir_all(root.join(".git/objects")).expect("mkdir .git");
         let bus = bus();
         let mut rx = bus.subscribe();
-        let execution = Arc::new(Mutex::new(Some(ExecutionId::new("exec-t".to_owned()))));
+        let execution = ActiveExecutions::new(None);
+        let _run = execution.hold(ExecutionId::new("exec-t".to_owned()));
         let fs = FilesystemRuntime::new(
             bus.clone(),
             FilesystemConfig {

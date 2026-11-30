@@ -318,7 +318,23 @@ impl SessionRuntime {
     ///
     /// # Errors
     /// Returns a [`ControlError`] if the PTY cannot be allocated or the shell cannot start.
-    pub fn open(&self, mut args: OpenSessionArgs) -> Result<SessionOpened, ControlError> {
+    pub fn open(&self, args: OpenSessionArgs) -> Result<SessionOpened, ControlError> {
+        self.open_tracked(args, || || {})
+    }
+
+    /// [`SessionRuntime::open`], calling `track` once the session is admitted, just before its
+    /// leader is spawned, so nothing the leader does comes before it. The release `track`
+    /// returns is called once the leader is finished: reaped, its output drained, its exit
+    /// published. A refused open never calls `track`; one whose spawn fails drops the release
+    /// uncalled.
+    ///
+    /// # Errors
+    /// As [`SessionRuntime::open`].
+    pub fn open_tracked<R: FnOnce() + Send + 'static>(
+        &self,
+        mut args: OpenSessionArgs,
+        track: impl FnOnce() -> R,
+    ) -> Result<SessionOpened, ControlError> {
         // Enforce the session limit before allocating a PTY; overflow is rejected cleanly.
         let active = self.status.counts().1;
         if active >= self.config.limits.max_sessions {
@@ -407,6 +423,8 @@ impl SessionRuntime {
             |user| (user.uid, user.gid),
         );
 
+        // Admitted: from here the leader may run, so whatever tracks it starts first.
+        let release = track();
         // Spawn the leader in the requested shape. Both shapes yield a child to wait on, an input
         // handle for `write_input`, and an output source for the single capture reader.
         let spawn = tracing::info_span!(
@@ -646,6 +664,7 @@ impl SessionRuntime {
             if let Some(entry) = &entry {
                 entry.mark_exited(exit_code, signal);
             }
+            release();
             waiter_registry.finish(&waiter_session);
             waiter_status.dec_sessions();
         });

@@ -51,6 +51,8 @@ pub struct ProcessEntry {
     pub session_id: Option<SessionId>,
     state: AtomicU8,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// True once the process is finished: reaped, its output drained, its exit published.
+    finished: tokio::sync::watch::Sender<bool>,
 }
 
 impl ProcessEntry {
@@ -74,7 +76,20 @@ impl ProcessEntry {
             session_id,
             state: AtomicU8::new(state_to_u8(ProcessState::Starting)),
             stdin: tokio::sync::Mutex::new(stdin),
+            finished: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// Whether the process is finished: true once it is reaped, its output drained and its exit
+    /// published, just before it leaves the registry.
+    #[must_use]
+    pub fn finished_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.finished.subscribe()
+    }
+
+    /// Say the process is finished.
+    pub fn mark_finished(&self) {
+        self.finished.send_replace(true);
     }
 
     /// Current lifecycle state.

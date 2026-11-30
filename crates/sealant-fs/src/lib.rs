@@ -8,10 +8,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![forbid(unsafe_code)]
 
+pub mod attribution;
 pub mod diff;
 pub mod runtime;
 pub mod snapshot;
 pub mod watcher;
 
-pub use runtime::{FilesystemConfig, FilesystemRuntime, SharedExecution};
+pub use attribution::{ActiveExecutions, ExecutionHold};
+pub use runtime::{FilesystemConfig, FilesystemRuntime};
 pub use snapshot::{Snapshot, snapshot};
