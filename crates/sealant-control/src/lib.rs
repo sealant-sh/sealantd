@@ -14,7 +14,7 @@ pub mod service;
 pub mod vsock;
 pub mod wss;
 
-pub use frame::{FrameError, read_frame, write_frame};
+pub use frame::{FrameError, FrameReader, read_frame, write_frame};
 pub use peer::peer_allowed;
 pub use scope::{ControlScope, ScopedService};
 pub use server::{ConnError, OUTBOUND_CAPACITY, handle_connection, serve_stdio, serve_unix};

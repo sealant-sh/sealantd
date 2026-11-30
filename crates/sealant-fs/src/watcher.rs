@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sealant_protocol::{
-    CaptureMethod, Confidence, EventPayload, FileChange, FileChangeKind, FileWatchOverflow,
+    CaptureMethod, Confidence, EventPayload, ExecutionId, FileChange, FileChangeKind,
+    FileWatchOverflow,
 };
 use sealant_telemetry::{Correlation, EventBus};
 
@@ -27,7 +28,7 @@ pub(crate) struct WatchContext {
     pub root: PathBuf,
     pub snapshot_config: SnapshotConfig,
     pub bus: Arc<EventBus>,
-    pub execution: crate::runtime::SharedExecution,
+    pub execution: Arc<crate::attribution::ActiveExecutions>,
 }
 
 /// Keeps the backend watcher and its worker thread alive; dropping it stops both.
@@ -47,16 +48,16 @@ impl Drop for WatcherHandle {
     }
 }
 
-fn publish(ctx: &WatchContext, payload: EventPayload) {
-    let execution = ctx
-        .execution
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+/// The execution an event belongs to, read when the backend delivered it: the worker can publish
+/// it later, after a short-lived exec has already ended.
+type Stamp = (Option<ExecutionId>, Confidence);
+
+fn publish(ctx: &WatchContext, stamp: &Stamp, payload: EventPayload) {
+    let (execution, confidence) = stamp.clone();
     ctx.bus.publish(
         &Correlation::new().execution(execution),
         CaptureMethod::Inotify,
-        Confidence::Observed,
+        confidence,
         payload,
     );
 }
@@ -195,6 +196,7 @@ fn adopt_new_dir(
     watcher_slot: &Mutex<Option<RecommendedWatcher>>,
     state: &mut WorkerState,
     dir: &Path,
+    stamp: &Stamp,
 ) {
     if watch_tree(watcher_slot, &mut state.watched, dir, &ctx.snapshot_config) == 0 {
         return;
@@ -224,6 +226,7 @@ fn adopt_new_dir(
         }
         publish(
             ctx,
+            stamp,
             EventPayload::FileChange(change(
                 FileChangeKind::Added,
                 rel,
@@ -238,19 +241,21 @@ fn handle_event(
     watcher_slot: &Mutex<Option<RecommendedWatcher>>,
     state: &mut WorkerState,
     event: notify::Event,
+    stamp: &Stamp,
 ) {
     // Overflow / lost events: report it, reconcile via a fresh snapshot diff, and re-register
     // watches for any directories whose create events were lost.
     if event.need_rescan() {
         publish(
             ctx,
+            stamp,
             EventPayload::FileWatchOverflow(FileWatchOverflow {
                 root: ctx.root.display().to_string(),
             }),
         );
         let fresh = snapshot(&ctx.root, &ctx.snapshot_config);
         for c in diff(&state.current, &fresh) {
-            publish(ctx, EventPayload::FileChange(c));
+            publish(ctx, stamp, EventPayload::FileChange(c));
         }
         state.current = fresh;
         watch_tree(
@@ -275,6 +280,7 @@ fn handle_event(
         if !is_in_ignored(&to, &ctx.snapshot_config) {
             publish(
                 ctx,
+                stamp,
                 EventPayload::FileChange(FileChange {
                     kind: FileChangeKind::Renamed,
                     path: to,
@@ -285,7 +291,7 @@ fn handle_event(
             );
             // A directory renamed into the tree needs watches just like a created one.
             if event.paths[1].is_dir() {
-                adopt_new_dir(ctx, watcher_slot, state, &event.paths[1]);
+                adopt_new_dir(ctx, watcher_slot, state, &event.paths[1], stamp);
             }
         }
         return;
@@ -324,18 +330,18 @@ fn handle_event(
             _ => None, // Access, Other, Any
         };
         if let Some(c) = mapped {
-            publish(ctx, EventPayload::FileChange(c));
+            publish(ctx, stamp, EventPayload::FileChange(c));
         }
         match &event.kind {
             // New directory: register watches beneath it (the kernel removes watches for
             // deleted directories on its own; we just forget them).
             EventKind::Create(CreateKind::Folder) => {
-                adopt_new_dir(ctx, watcher_slot, state, path);
+                adopt_new_dir(ctx, watcher_slot, state, path, stamp);
             }
             EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
                 if path.is_dir() =>
             {
-                adopt_new_dir(ctx, watcher_slot, state, path);
+                adopt_new_dir(ctx, watcher_slot, state, path, stamp);
             }
             EventKind::Remove(_) => {
                 state.watched.remove(path);
@@ -358,12 +364,13 @@ pub(crate) fn build_watcher(
     let root = ctx.root.clone();
     let ctx = Arc::new(ctx);
     let watcher_slot: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
-    let (tx, rx) = mpsc::channel::<notify::Event>();
+    let (tx, rx) = mpsc::channel::<(notify::Event, Stamp)>();
 
+    let execution = ctx.execution.clone();
     let mut watcher =
         notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
             Ok(event) => {
-                let _ = tx.send(event);
+                let _ = tx.send((event, execution.attribution()));
             }
             Err(error) => tracing::warn!(%error, "filesystem watcher error"),
         })?;
@@ -391,8 +398,8 @@ pub(crate) fn build_watcher(
                 current: baseline,
                 watched,
             };
-            while let Ok(event) = rx.recv() {
-                handle_event(&ctx, &worker_slot, &mut state, event);
+            while let Ok((event, stamp)) = rx.recv() {
+                handle_event(&ctx, &worker_slot, &mut state, event, &stamp);
             }
         })
         .map_err(|e| notify::Error::io(e).add_path(root))?;

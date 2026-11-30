@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::frame::{FrameError, read_frame, write_frame};
+use crate::frame::{FrameError, FrameReader, write_frame};
 use crate::service::{
     ChannelRegistry, CloserRegistry, ConnHandle, ControlService, EventSubscription as _,
 };
@@ -180,7 +180,7 @@ async fn route_inbound_stream(channels: &ChannelRegistry, frame: StreamFrame) {
 /// Returns when the peer disconnects, a transport error occurs, or shutdown is signalled.
 pub async fn handle_connection<S, R, W>(
     service: Arc<S>,
-    mut reader: R,
+    reader: R,
     writer: W,
     mut shutdown: watch::Receiver<bool>,
 ) where
@@ -254,6 +254,7 @@ pub async fn handle_connection<S, R, W>(
     // the spooled backlog can be long, so they run beside the loop, which keeps reading the
     // connection's other frames and its close.
     let mut beside = JoinSet::new();
+    let mut frames = FrameReader::new(reader, max_frame_bytes);
     loop {
         tokio::select! {
             Some(_) = beside.join_next(), if !beside.is_empty() => {}
@@ -262,7 +263,9 @@ pub async fn handle_connection<S, R, W>(
                     break;
                 }
             }
-            frame = read_frame(&mut reader, max_frame_bytes) => {
+            // Cancel-safe: when another branch wins mid-frame, the bytes read so far stay in
+            // `frames` for the next turn.
+            frame = frames.read_frame() => {
                 match frame {
                     Ok(Some(body)) => {
                         match decode_inbound(&body) {
@@ -469,6 +472,7 @@ pub async fn serve_stdio<S: ControlService>(service: Arc<S>, shutdown: watch::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::read_frame;
     use crate::service::BroadcastEvents;
     use sealant_protocol::{
         CaptureMethod, ChannelId, Command, CommandResult, Confidence, ControlRequest,

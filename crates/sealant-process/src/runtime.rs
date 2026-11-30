@@ -332,6 +332,10 @@ impl ProcessRuntime {
         );
 
         let chunk_size = self.config.io_chunk_bytes;
+        // Set once the process is reaped: from then on a pipe a process it left behind holds open
+        // is read only while it keeps writing ([`capture_stream`]).
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
+        let drain = Duration::from_millis(self.config.exec_drain_ms);
         // This process's patterns live as long as its capture readers.
         let redactor = secret_env.mask(&self.redactor);
         drop(secret_env);
@@ -350,6 +354,10 @@ impl ProcessRuntime {
                 redactor.clone(),
                 self.status.clone(),
                 attach.clone(),
+                Drain {
+                    exited: exited_rx.clone(),
+                    quiet: drain,
+                },
             ))
         });
         let stderr_handle = stderr.map(|s| {
@@ -365,6 +373,10 @@ impl ProcessRuntime {
                 redactor.clone(),
                 self.status.clone(),
                 attach.clone(),
+                Drain {
+                    exited: exited_rx.clone(),
+                    quiet: drain,
+                },
             ))
         });
 
@@ -382,16 +394,34 @@ impl ProcessRuntime {
             // Reaped: hand the pid back to the orphan reaper before anything slower runs, so a
             // reused pid can never be mistaken for a child of ours.
             drop(spawned_pid);
-            // Drain captured output before publishing the exit, so all io.chunks precede it.
-            if let Some(handle) = stdout_handle {
-                let _ = handle.await;
+            // Drain captured output before publishing the exit, so all io.chunks precede it. A
+            // process the leader left running can hold the pipes open for as long as it lives, so
+            // the capture tasks stop once the pipes go quiet ([`capture_stream`]) rather than
+            // waiting for their end.
+            exited_tx.send_replace(true);
+            let mut cut_off = Vec::new();
+            for (stream, handle) in [
+                (StreamKind::Stdout, stdout_handle),
+                (StreamKind::Stderr, stderr_handle),
+            ] {
+                if let Some(handle) = handle
+                    && let Ok(Captured::CutOff) = handle.await
+                {
+                    cut_off.push(stream);
+                }
             }
-            if let Some(handle) = stderr_handle {
-                let _ = handle.await;
+            if !cut_off.is_empty() {
+                tracing::info!(
+                    process_id = %waiter_proc,
+                    streams = ?cut_off,
+                    "the exec exited while a process it started still held its output open; \
+                     its later output is not recorded"
+                );
             }
             // Both capture tasks have joined, so by here the attach channel has received every byte
-            // of stdout/stderr. Emit a final End{exit_code, signal} so the gateway maps the exec
-            // channel's exit-status (the lossless analogue of the IoChunk→ProcessExited telemetry).
+            // of stdout/stderr it will get. Emit a final End{exit_code, signal} so the gateway maps
+            // the exec channel's exit-status (the lossless analogue of the IoChunk→ProcessExited
+            // telemetry).
             if let Some(sink) = waiter_attach {
                 let end = StreamFrame::end(
                     sink.channel_id.clone(),
@@ -417,6 +447,7 @@ impl ProcessRuntime {
                     duration_micros,
                 }),
             );
+            waiter_entry.mark_finished();
             waiter_registry.remove(&waiter_proc);
             waiter_status.dec_processes();
         });
@@ -584,11 +615,33 @@ async fn run_to_exit(
     }
 }
 
+/// When a capture stops reading a pipe whose process has exited.
+struct Drain {
+    /// True once the process is reaped.
+    exited: tokio::sync::watch::Receiver<bool>,
+    /// How long the pipe may go without a byte, after the exit, before the capture stops.
+    quiet: Duration,
+}
+
+/// How many quiet windows, after the exit, a pipe that never goes quiet is read for.
+const DRAIN_WINDOWS: u32 = 10;
+
+/// How a capture ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Captured {
+    /// The pipe closed.
+    Eof,
+    /// A read failed.
+    Failed,
+    /// The process exited and another process still held the pipe open.
+    CutOff,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "captured pipe needs full context per task"
 )]
-async fn capture_stream<R: AsyncRead + Unpin>(
+async fn capture_stream<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     stream: StreamKind,
     mode: CaptureMode,
@@ -598,20 +651,10 @@ async fn capture_stream<R: AsyncRead + Unpin>(
     redactor: Arc<Redactor>,
     status: Arc<RuntimeStatus>,
     attach: Option<AttachSink>,
-) {
+    drain: Drain,
+) -> Captured {
     // When attached we must read every byte even if telemetry capture is disabled, so the reliable
-    // exec-attach stream stays lossless. When neither capture nor attach is active we just drain.
-    if matches!(mode, CaptureMode::Disabled) && attach.is_none() {
-        let mut sink = [0u8; 8192];
-        loop {
-            match reader.read(&mut sink).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-        return;
-    }
-
+    // exec-attach stream stays lossless. Disabled capture with no attach only drains the pipe.
     let mut offset = StreamOffset::ZERO;
     let mut buf = vec![0u8; chunk_size.max(1)];
     let mut attach = attach;
@@ -627,11 +670,44 @@ async fn capture_stream<R: AsyncRead + Unpin>(
             redactor.stream(),
         )
     });
-    let end = loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(0) => break FinishReason::Eof,
+    let Drain { mut exited, quiet } = drain;
+    // Set when the process is reaped: what it wrote is already in the pipe and reads at once, so
+    // from then on the pipe is read while it keeps producing bytes, for at most
+    // `DRAIN_WINDOWS` quiet windows. A process it left in the background, which holds the pipe
+    // open, then keeps its pipe but is no longer recorded.
+    let mut exited_at: Option<tokio::time::Instant> = None;
+    let mut last_byte = tokio::time::Instant::now();
+    let captured = loop {
+        if exited_at.is_none() && *exited.borrow_and_update() {
+            let now = tokio::time::Instant::now();
+            exited_at = Some(now);
+            last_byte = now;
+        }
+        let read = match exited_at {
+            Some(at) => {
+                let deadline = (last_byte + quiet).min(at + quiet * DRAIN_WINDOWS);
+                match tokio::time::timeout_at(deadline, reader.read(&mut buf)).await {
+                    Ok(read) => read,
+                    Err(_) => break Captured::CutOff,
+                }
+            }
+            // `read` is cancel-safe: a read the exit interrupts consumed no byte.
+            None => tokio::select! {
+                read = reader.read(&mut buf) => read,
+                changed = exited.changed() => {
+                    if changed.is_err() {
+                        // The waiter is gone without saying so: treat it as the exit.
+                        exited_at = Some(tokio::time::Instant::now());
+                        last_byte = tokio::time::Instant::now();
+                    }
+                    continue;
+                }
+            },
+        };
+        let n = match read {
+            Ok(0) => break Captured::Eof,
             Ok(n) => n,
-            Err(_) => break FinishReason::Cutoff,
+            Err(_) => break Captured::Failed,
         };
 
         // (b) reliable exec-attach fan-out (backpressured, RAW bytes, never redacted). Sharing this
@@ -649,16 +725,31 @@ async fn capture_stream<R: AsyncRead + Unpin>(
         // counts the bytes; disabled capture only reads to feed the attach.
         if let Some(recorder) = &mut recorder {
             recorder.read(&buf[..n]);
-            continue;
-        }
-        if matches!(mode, CaptureMode::MetadataOnly) {
+        } else if matches!(mode, CaptureMode::MetadataOnly) {
             bus.publish_metadata(&correlation, CaptureMethod::Pipe, stream, offset, n as u64);
+            offset = offset.advance(n as u64);
         }
-        offset = offset.advance(n as u64);
+        last_byte = tokio::time::Instant::now();
     };
     if let Some(recorder) = &mut recorder {
-        recorder.end(end);
+        recorder.end(match captured {
+            Captured::Eof => FinishReason::Eof,
+            Captured::Failed | Captured::CutOff => FinishReason::Cutoff,
+        });
     }
+    if captured == Captured::CutOff {
+        // Keep reading what the process left behind writes, unrecorded, so it never meets a
+        // closed pipe (`SIGPIPE`) and lives on as it was started to.
+        tokio::spawn(async move {
+            let mut sink = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
+    captured
 }
 
 #[cfg(test)]
@@ -994,6 +1085,88 @@ mod tests {
             .flat_map(|content| content.as_slice().to_vec())
             .collect();
         assert_eq!(String::from_utf8_lossy(&recorded), "tail split-secr");
+    }
+
+    /// Kills a test's process group when the test ends, however it ends.
+    struct KillGroup(i32);
+
+    impl Drop for KillGroup {
+        fn drop(&mut self) {
+            let _ = signals::signal_group(self.0, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+
+    /// A process the exec left running in the background holds its stdout and stderr open. The
+    /// exec still ends soon after its leader: the channel's end, the exit and the freed slot all
+    /// arrive within the drain window, not when the background process ends, and that process
+    /// is left running.
+    #[tokio::test]
+    async fn an_exec_ends_while_a_process_it_left_running_holds_its_output() {
+        let mut rt = runtime();
+        Arc::make_mut(&mut rt.config).exec_drain_ms = 100;
+        let mut rx = rt.bus.subscribe();
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        let started = Instant::now();
+        let accepted = rt
+            .exec_attached(
+                exec_args(
+                    "/bin/sh",
+                    &[
+                        "-c",
+                        "(sleep 30 & echo \"bg=$!\") ; echo leader-done; exit 0",
+                    ],
+                ),
+                None,
+                None,
+                ChannelId::new("chan_bg"),
+                out_tx,
+            )
+            .expect("spawn");
+        let _cleanup = KillGroup(accepted.pgid);
+
+        let payloads = collect_until_exit(&mut rx).await;
+        let exited_after = started.elapsed();
+        match payloads.last() {
+            Some(EventPayload::ProcessExited(e)) => assert_eq!(e.exit_code, Some(0)),
+            other => panic!("expected exit, got {other:?}"),
+        }
+        assert!(
+            exited_after < Duration::from_secs(5),
+            "the exit took {exited_after:?}"
+        );
+        let stdout = String::from_utf8(stream_bytes(&payloads, StreamKind::Stdout)).expect("utf-8");
+        assert!(stdout.ends_with("leader-done\n"), "stdout: {stdout:?}");
+        let background: i32 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("bg="))
+            .and_then(|pid| pid.parse().ok())
+            .expect("the background pid");
+
+        let mut attached = Vec::new();
+        let end = loop {
+            let message = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+                .await
+                .expect("the channel ends with the exit")
+                .expect("frame");
+            let ServerMessage::Stream(frame) = message else {
+                panic!("unexpected message {message:?}");
+            };
+            match frame.payload {
+                sealant_protocol::StreamPayload::Data { data } => {
+                    attached.extend_from_slice(data.as_slice());
+                }
+                sealant_protocol::StreamPayload::End(end) => break end,
+                other => panic!("unexpected payload {other:?}"),
+            }
+        };
+        assert_eq!(end.exit_code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&attached), stdout);
+        assert_eq!(rt.registry.len(), 0);
+        assert_eq!(rt.status.counts().0, 0, "the process slot is free");
+        assert!(
+            is_running(background),
+            "the background process is left running"
+        );
     }
 
     #[tokio::test]

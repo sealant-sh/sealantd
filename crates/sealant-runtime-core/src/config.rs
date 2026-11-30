@@ -127,6 +127,10 @@ impl People {
     }
 }
 
+const fn default_exec_drain_ms() -> u64 {
+    500
+}
+
 /// All runtime configuration. Values are validated by [`RuntimeConfig::validate`] before the
 /// daemon reports healthy. Secrets are never emitted; [`RuntimeConfig::sanitized_summary`] exposes
 /// only allowlisted, non-secret fields.
@@ -186,6 +190,11 @@ pub struct RuntimeConfig {
     pub heartbeat_interval_ms: u64,
     /// Shutdown grace period in milliseconds.
     pub shutdown_grace_ms: u64,
+    /// Once an `exec`'s process has exited, how long its stdout or stderr may go without a byte
+    /// before the daemon stops waiting for the pipe to close. A process it started in the
+    /// background still holds the pipe; without this the exec would never finish.
+    #[serde(default = "default_exec_drain_ms")]
+    pub exec_drain_ms: u64,
     /// How long the final capture flush of a shutdown (`SIGTERM`, `SIGINT`,
     /// `runtime.gracefulShutdown`) may take, from the moment the shutdown began, before the
     /// daemon gives up on it and exits `75` with its staging directory kept. `None`: until it
@@ -269,6 +278,7 @@ impl RuntimeConfig {
             capture: CapturePolicy::default(),
             heartbeat_interval_ms: 15_000,
             shutdown_grace_ms: 10_000,
+            exec_drain_ms: default_exec_drain_ms(),
             shutdown_final_deadline_ms: None,
             io_chunk_bytes: 64 * 1024,
             spool_dir: None,
