@@ -89,6 +89,11 @@ pub struct ProcessRuntime {
     pub redactor: Arc<Redactor>,
 }
 
+/// The `track` of an exec nothing tracks.
+fn untracked() -> fn() {
+    || {}
+}
+
 fn validate_env(env: &[sealant_protocol::EnvVar]) -> Result<(), ControlError> {
     for var in env {
         if var.key.is_empty()
@@ -120,7 +125,26 @@ impl ProcessRuntime {
         request_id: Option<RequestId>,
         session: Option<SessionMark>,
     ) -> Result<ExecAccepted, ControlError> {
-        self.exec_inner(args, request_id, session, None)
+        self.exec_inner(args, request_id, session, None, untracked)
+    }
+
+    /// [`ProcessRuntime::exec`] or [`ProcessRuntime::exec_attached`] (with `attach`), calling
+    /// `track` once the exec is admitted, just before its process is spawned, so nothing the
+    /// process does comes before it. The release `track` returns is called once the process is
+    /// finished: reaped, its output drained, its exit published. A refused exec never calls
+    /// `track`; one whose spawn fails drops the release uncalled.
+    ///
+    /// # Errors
+    /// As [`ProcessRuntime::exec`].
+    pub fn exec_tracked<R: FnOnce() + Send + 'static>(
+        &self,
+        args: ExecArgs,
+        request_id: Option<RequestId>,
+        session: Option<SessionMark>,
+        attach: Option<AttachSink>,
+        track: impl FnOnce() -> R,
+    ) -> Result<ExecAccepted, ControlError> {
+        self.exec_inner(args, request_id, session, attach, track)
     }
 
     /// Spawn a non-interactive process with its stdout/stderr additionally bound to a reliable
@@ -140,15 +164,16 @@ impl ProcessRuntime {
         out_tx: mpsc::Sender<ServerMessage>,
     ) -> Result<ExecAccepted, ControlError> {
         let sink = AttachSink::new(channel_id, out_tx);
-        self.exec_inner(args, request_id, session, Some(sink))
+        self.exec_inner(args, request_id, session, Some(sink), untracked)
     }
 
-    fn exec_inner(
+    fn exec_inner<R: FnOnce() + Send + 'static>(
         &self,
         mut args: ExecArgs,
         request_id: Option<RequestId>,
         session: Option<SessionMark>,
         attach: Option<AttachSink>,
+        track: impl FnOnce() -> R,
     ) -> Result<ExecAccepted, ControlError> {
         if args.executable.trim().is_empty() {
             return Err(ControlError::invalid_argument(
@@ -268,6 +293,8 @@ impl ProcessRuntime {
         command.process_group(0);
         command.kill_on_drop(true);
 
+        // Admitted: from here the process may run, so whatever tracks it starts first.
+        let release = track();
         // Spawn under the reap gate: the pid must be registered before the orphan reaper can peek
         // at it, or a fast-exiting child gets misread as an adopted orphan and its status stolen.
         let spawn = tracing::info_span!(
@@ -448,6 +475,7 @@ impl ProcessRuntime {
                 }),
             );
             waiter_entry.mark_finished();
+            release();
             waiter_registry.remove(&waiter_proc);
             waiter_status.dec_processes();
         });

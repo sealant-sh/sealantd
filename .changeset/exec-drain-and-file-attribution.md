@@ -14,8 +14,8 @@ Three sealantd fixes.
 - **File changes name an execution only while it runs alone.** sealantd used to stamp a file change
   with the execution that started last, even one whose exec was refused, so a second exec or shell
   took the credit for a run's edits. A change now names an execution only when exactly one exec,
-  session or started execution is running (an exec or session counts for 250 ms after it ends, for
-  writes the watcher sees late). While two or more run, it names none and its `confidence` is
+  session or started execution is running. An exec or session counts from just before its process
+  starts until 250 ms after it ends, for writes the watcher sees late. While two or more run, it names none and its `confidence` is
   `unknown`.
 - **A control connection no longer loses its framing.** Reading a frame could be interrupted
   partway by other work on the connection, and the rest of the frame was then read as a new length.

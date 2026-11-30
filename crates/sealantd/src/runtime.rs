@@ -12,7 +12,7 @@ use sealant_fs::snapshot::SnapshotConfig;
 use sealant_fs::{ActiveExecutions, FilesystemConfig, FilesystemRuntime};
 use sealant_network::owner::refusal_error;
 use sealant_network::{ForwardOwner, ForwardRuntime, NetworkConfig, NetworkRuntime};
-use sealant_process::{ProcessRegistry, ProcessRuntime, SftpRuntime};
+use sealant_process::{AttachSink, ProcessRegistry, ProcessRuntime, SftpRuntime};
 use sealant_protocol::{
     Capabilities, Command, CommandResult, Confidence, ControlError, ControlRequest,
     ControlResponse, EventEnvelope, EventPayload, ExecutionId, Feature, FeatureMatrix,
@@ -1421,9 +1421,14 @@ impl Runtime {
             Command::Exec(args) => {
                 let execution_id = args.execution_id.clone();
                 let session = self.session_mark(&args);
-                match self.processes.exec(args, Some(rid.clone()), session) {
+                match self.processes.exec_tracked(
+                    args,
+                    Some(rid.clone()),
+                    session,
+                    None,
+                    self.track_execution(execution_id),
+                ) {
                     Ok(accepted) => {
-                        self.hold_execution_for_process(execution_id, &accepted.process_id);
                         ControlResponse::ok_with(rid, CommandResult::ExecAccepted(accepted))
                     }
                     Err(error) => ControlResponse::error(rid, error),
@@ -1484,9 +1489,11 @@ impl Runtime {
             }
             Command::OpenSession(args) => {
                 let execution_id = args.execution_id.clone();
-                match self.sessions.open(args) {
+                match self
+                    .sessions
+                    .open_tracked(args, self.track_execution(execution_id))
+                {
                     Ok(opened) => {
-                        self.hold_execution_for_session(execution_id, &opened.session_id);
                         ControlResponse::ok_with(rid, CommandResult::SessionOpened(opened))
                     }
                     Err(error) => ControlResponse::error(rid, error),
@@ -1611,13 +1618,16 @@ impl Runtime {
                 let execution_id = args.execution_id.clone();
                 // The archives unpack during the call; its bootstrap runs on as a process.
                 let unpacking = execution_id.clone().map(|id| self.fs_execution.hold(id));
-                let applied = crate::dotfiles_verb::apply(&self.processes, args, rid.clone()).await;
+                let applied = crate::dotfiles_verb::apply(
+                    &self.processes,
+                    args,
+                    rid.clone(),
+                    self.track_execution(execution_id),
+                )
+                .await;
                 drop(unpacking);
                 match applied {
                     Ok(applied) => {
-                        if let Some(bootstrap) = &applied.bootstrap {
-                            self.hold_execution_for_process(execution_id, &bootstrap.process_id);
-                        }
                         ControlResponse::ok_with(rid, CommandResult::DotfilesApplied(applied))
                     }
                     Err(error) => ControlResponse::error(rid, error),
@@ -1708,43 +1718,26 @@ impl Runtime {
         (!*session.exit_watch().borrow()).then(|| session.mark())
     }
 
-    /// An admitted exec under `execution_id` runs in the workspace until its process finishes:
-    /// while it is the only execution running, filesystem events name it.
-    fn hold_execution_for_process(
+    /// The `track` of an exec or session under `execution_id`: called once it is admitted, just
+    /// before its process is spawned, it holds the execution in the running set; the release it
+    /// returns, called when the process finishes, lets it go a linger later. While it is the only
+    /// execution running, filesystem events name it.
+    fn track_execution(
         &self,
         execution_id: Option<ExecutionId>,
-        process_id: &ProcessId,
-    ) {
-        let Some(id) = execution_id else { return };
-        // Gone from the registry: it has finished already.
-        let Some(entry) = self.processes.registry.get(process_id) else {
-            return;
-        };
-        self.hold_execution_until(id, entry.finished_watch());
-    }
-
-    /// An opened session under `execution_id` runs in the workspace until its leader exits.
-    fn hold_execution_for_session(
-        &self,
-        execution_id: Option<ExecutionId>,
-        session_id: &sealant_protocol::SessionId,
-    ) {
-        let Some(id) = execution_id else { return };
-        let Some(entry) = self.sessions.registry.get(session_id) else {
-            return;
-        };
-        self.hold_execution_until(id, entry.exit_watch());
-    }
-
-    fn hold_execution_until(&self, id: ExecutionId, mut ended: tokio::sync::watch::Receiver<bool>) {
-        let hold = self.fs_execution.hold(id);
-        tokio::spawn(async move {
-            // An error is the end's sender gone, which also ends it.
-            let _ = ended.wait_for(|ended| *ended).await;
-            // A write just before the end can reach the watcher just after it.
-            tokio::time::sleep(EXECUTION_HOLD_LINGER).await;
-            drop(hold);
-        });
+    ) -> impl FnOnce() -> Box<dyn FnOnce() + Send> + use<> {
+        let active = self.fs_execution.clone();
+        move || {
+            let hold = execution_id.map(|id| active.hold(id));
+            Box::new(move || {
+                let Some(hold) = hold else { return };
+                tokio::spawn(async move {
+                    // A write just before the end can reach the watcher just after it.
+                    tokio::time::sleep(EXECUTION_HOLD_LINGER).await;
+                    drop(hold);
+                });
+            })
+        }
     }
 
     fn stop_execution(&self, execution_id: &ExecutionId) {
@@ -1792,15 +1785,14 @@ impl Runtime {
                 let execution_id = args.execution_id.clone();
                 let channel_id = self.idgen.channel_id();
                 let session = self.session_mark(&args);
-                match self.processes.exec_attached(
+                match self.processes.exec_tracked(
                     args,
                     Some(rid.clone()),
                     session,
-                    channel_id.clone(),
-                    conn.out_tx.clone(),
+                    Some(AttachSink::new(channel_id.clone(), conn.out_tx.clone())),
+                    self.track_execution(execution_id),
                 ) {
                     Ok(accepted) => {
-                        self.hold_execution_for_process(execution_id, &accepted.process_id);
                         // Eager closer: a connection drop kills the attached process group (so a
                         // disconnected gateway does not leave a bootstrap exec running). The capture
                         // tasks then hit EOF and exit; the waiter reaps the registry entry.

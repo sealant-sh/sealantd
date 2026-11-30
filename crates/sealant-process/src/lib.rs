@@ -32,6 +32,6 @@ pub struct SessionMark {
     pub gid: u32,
     pub marker: String,
 }
-pub use runtime::ProcessRuntime;
+pub use runtime::{AttachSink, ProcessRuntime};
 pub use sftp::SftpRuntime;
 pub use spawn::{Bound, CommandGateExt, GatedChild, SpawnedPid};
