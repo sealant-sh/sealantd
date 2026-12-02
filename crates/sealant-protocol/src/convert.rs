@@ -2009,6 +2009,20 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, WireError> {
     wire::ClientMessage::decode(bytes)?.try_into()
 }
 
+/// The request id of a client frame that [`decode_client`] rejected, when the frame is a
+/// well-formed request whose command or arguments are what failed: the caller is waiting on that
+/// id, so its error answer must carry it. `None` for bytes that are not a request at all, or one
+/// without an id.
+#[must_use]
+pub fn salvage_request_id(bytes: &[u8]) -> Option<RequestId> {
+    match wire::ClientMessage::decode(bytes).ok()?.message? {
+        wire::client_message::Message::Request(request) if !request.request_id.is_empty() => {
+            Some(RequestId::new(request.request_id))
+        }
+        _ => None,
+    }
+}
+
 /// Encode a server message to protobuf bytes.
 #[must_use]
 pub fn encode_server(message: &ServerMessage) -> Vec<u8> {
@@ -2041,6 +2055,24 @@ pub fn decode_event(bytes: &[u8]) -> Result<EventEnvelope, WireError> {
 mod tests {
     use super::*;
     use crate::SCHEMA_VERSION;
+
+    #[test]
+    fn a_request_that_fails_to_parse_still_names_its_id() {
+        // A request with an id and no command: protobuf decodes it, the command check rejects it.
+        let request = wire::ControlRequest {
+            schema_version: SCHEMA_VERSION,
+            request_id: "req_bad".to_owned(),
+            ..Default::default()
+        };
+        let bytes = wire::ClientMessage {
+            message: Some(wire::client_message::Message::Request(Box::new(request))),
+        }
+        .encode_to_vec();
+        assert!(decode_client(&bytes).is_err());
+        assert_eq!(salvage_request_id(&bytes), Some(RequestId::new("req_bad")));
+        // Bytes that are not a request name no id.
+        assert_eq!(salvage_request_id(b"\xff\x00\xfe not protobuf"), None);
+    }
 
     #[test]
     fn client_exec_round_trips_through_protobuf() {

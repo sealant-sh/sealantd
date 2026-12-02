@@ -16,6 +16,10 @@
 //!      plain `404` and closed.
 //!   3. Bounded resources: a connection semaphore, a handshake deadline, and a WebSocket message
 //!      size cap derived from the service's `max_frame_bytes`.
+//!   4. Liveness: the daemon pings a connection every [`WssConfig::ping_interval`] and drops one
+//!      that has sent nothing, not even a pong, for [`WssConfig::idle_timeout`], so a peer whose
+//!      host vanished does not hold a connection (and its channels) open forever. A `Close`
+//!      frame ends the connection like an EOF.
 //!
 //! Wire: binary messages carry the **exact** length-prefixed Protobuf byte stream the other
 //! frontends carry. The WebSocket is adapted into `AsyncRead` + `AsyncWrite` and handed to the
@@ -29,17 +33,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::BufWriter;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
+use tokio_util::sync::{CancellationToken, PollSender};
 
 use crate::server::handle_connection;
 use crate::service::ControlService;
@@ -52,6 +61,19 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// Default TLS + WebSocket handshake deadline.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the daemon pings a connection, by default.
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long a connection may send nothing, not even a pong, before the daemon drops it, by
+/// default: three pings unanswered.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Messages queued for the peer before the connection's writer waits.
+const PEER_QUEUE: usize = 16;
+
+/// How long the daemon waits to send its own `Close` as a connection ends.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// Framing prefix plus body; a WebSocket message never needs to be larger than one frame.
 const LENGTH_PREFIX_BYTES: usize = 4;
@@ -73,6 +95,10 @@ pub struct WssConfig {
     pub client_ca_path: PathBuf,
     pub max_connections: usize,
     pub handshake_timeout: Duration,
+    /// How often an established connection is pinged.
+    pub ping_interval: Duration,
+    /// How long an established connection may send nothing before it is dropped.
+    pub idle_timeout: Duration,
 }
 
 impl WssConfig {
@@ -90,6 +116,8 @@ impl WssConfig {
             client_ca_path: client_ca_path.into(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            ping_interval: DEFAULT_PING_INTERVAL,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
 }
@@ -201,6 +229,14 @@ pub struct WssListener {
     acceptor: TlsAcceptor,
     max_connections: usize,
     handshake_timeout: Duration,
+    liveness: Liveness,
+}
+
+/// When an established connection is pinged, and when its silence ends it.
+#[derive(Debug, Clone, Copy)]
+struct Liveness {
+    ping_interval: Duration,
+    idle_timeout: Duration,
 }
 
 impl std::fmt::Debug for WssListener {
@@ -222,6 +258,11 @@ impl WssListener {
         if config.max_connections == 0 {
             return Err(invalid("wss max_connections must be at least 1"));
         }
+        if config.ping_interval.is_zero() || config.idle_timeout.is_zero() {
+            return Err(invalid(
+                "wss ping interval and idle timeout must be positive",
+            ));
+        }
         let tls = build_tls_config(config)?;
         let listener = TcpListener::bind(config.listen).await?;
         Ok(Self {
@@ -229,6 +270,10 @@ impl WssListener {
             acceptor: TlsAcceptor::from(tls),
             max_connections: config.max_connections,
             handshake_timeout: config.handshake_timeout,
+            liveness: Liveness {
+                ping_interval: config.ping_interval,
+                idle_timeout: config.idle_timeout,
+            },
         })
     }
 
@@ -279,6 +324,7 @@ impl WssListener {
                     let service = service.clone();
                     let shutdown = shutdown.clone();
                     let handshake_timeout = self.handshake_timeout;
+                    let liveness = self.liveness;
                     connections.spawn(async move {
                         let _permit = permit;
                         let handshake = tokio::time::timeout(
@@ -298,22 +344,7 @@ impl WssListener {
                             }
                         };
                         tracing::debug!(%peer, "wss control connection established");
-                        let (sink, stream) = websocket.split();
-                        let reader = StreamReader::new(
-                            stream.filter_map(|message| futures::future::ready(message_to_bytes(message))),
-                        );
-                        let writer = BufWriter::with_capacity(
-                            WRITE_BUFFER_BYTES,
-                            SinkWriter::new(CopyToBytes::new(
-                                sink.sink_map_err(|e: tokio_tungstenite::tungstenite::Error| {
-                                    io::Error::new(io::ErrorKind::BrokenPipe, e)
-                                })
-                                .with(|bytes: bytes_shim::Bytes| {
-                                    futures::future::ready(Ok::<_, io::Error>(Message::Binary(bytes)))
-                                }),
-                            )),
-                        );
-                        handle_connection(service, reader, writer, shutdown).await;
+                        serve_socket(service, websocket, liveness, shutdown).await;
                         tracing::debug!(%peer, "wss control connection closed");
                     });
                 }
@@ -376,19 +407,153 @@ async fn accept_control_socket(
     tokio_tungstenite::accept_hdr_async_with_config(tls, callback, Some(ws_config)).await
 }
 
-/// Inbound message → bytes for the frame reader. Binary carries protocol bytes; a Close (or a
-/// transport error) ends the stream as EOF/error; text and control frames are ignored (pings are
-/// answered by tungstenite when the stream is polled).
-fn message_to_bytes(
-    message: Result<Message, tokio_tungstenite::tungstenite::Error>,
-) -> Option<io::Result<bytes_shim::Bytes>> {
+/// Serve one established WebSocket with [`handle_connection`]: its binary messages are the
+/// byte stream, and a pump writes the connection's bytes to the peer beside pings.
+async fn serve_socket<S: ControlService>(
+    service: Arc<S>,
+    websocket: ControlSocket,
+    liveness: Liveness,
+    shutdown: watch::Receiver<bool>,
+) {
+    let (sink, stream) = websocket.split();
+    let heard = Arc::new(Heard::now());
+    // Cancelled when the peer has gone silent, or its socket failed: the reader then ends.
+    let gone = CancellationToken::new();
+    let (to_peer, queued) = mpsc::channel::<Message>(PEER_QUEUE);
+    let pump = tokio::spawn(pump_to_peer(
+        sink,
+        queued,
+        heard.clone(),
+        liveness,
+        gone.clone(),
+    ));
+    let reader = StreamReader::new(
+        stream
+            .take_until(Box::pin(gone.clone().cancelled_owned()))
+            .inspect(move |_| heard.touch())
+            .map(read_message)
+            .take_while(|read| futures::future::ready(!matches!(read, Read::End)))
+            .filter_map(|read| {
+                futures::future::ready(match read {
+                    Read::Bytes(bytes) => Some(Ok(bytes)),
+                    Read::Failed(error) => Some(Err(error)),
+                    Read::Skip | Read::End => None,
+                })
+            }),
+    );
+    let writer = BufWriter::with_capacity(
+        WRITE_BUFFER_BYTES,
+        SinkWriter::new(CopyToBytes::new(
+            PollSender::new(to_peer)
+                .sink_map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                .with(|bytes: bytes_shim::Bytes| {
+                    futures::future::ready(Ok::<_, io::Error>(Message::Binary(bytes)))
+                }),
+        )),
+    );
+    handle_connection(service, reader, writer, shutdown).await;
+    // The writer is gone, so the pump sends what is queued, then the daemon's `Close`.
+    let _ = pump.await;
+}
+
+/// When the peer last sent anything.
+#[derive(Debug)]
+struct Heard {
+    since: Instant,
+    millis: AtomicU64,
+}
+
+impl Heard {
+    fn now() -> Self {
+        Self {
+            since: Instant::now(),
+            millis: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let millis = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.millis.store(millis, Ordering::Relaxed);
+    }
+
+    fn silent_for(&self) -> Duration {
+        self.since
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.millis.load(Ordering::Relaxed)))
+    }
+}
+
+/// Write the connection's messages to the peer, ping it every `ping_interval`, and end the
+/// connection (`gone`) once it has sent nothing for `idle_timeout`. A send the peer holds up for
+/// that long ends it too. When the connection's writer goes, the daemon's `Close` follows what
+/// is queued.
+async fn pump_to_peer(
+    mut sink: SplitSink<ControlSocket, Message>,
+    mut queued: mpsc::Receiver<Message>,
+    heard: Arc<Heard>,
+    liveness: Liveness,
+    gone: CancellationToken,
+) {
+    let Liveness {
+        ping_interval,
+        idle_timeout,
+    } = liveness;
+    let mut ping = tokio::time::interval_at(Instant::now() + ping_interval, ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let message = tokio::select! {
+            message = queued.recv() => match message {
+                Some(message) => message,
+                None => {
+                    let _ = tokio::time::timeout(CLOSE_GRACE, sink.send(Message::Close(None))).await;
+                    break;
+                }
+            },
+            _ = ping.tick() => {
+                if heard.silent_for() >= idle_timeout {
+                    tracing::info!(
+                        "dropping a wss control connection that sent nothing for {idle_timeout:?}"
+                    );
+                    break;
+                }
+                Message::Ping(bytes_shim::Bytes::new())
+            }
+        };
+        if !matches!(
+            tokio::time::timeout(idle_timeout, sink.send(message)).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+    gone.cancel();
+}
+
+/// One inbound WebSocket message, as the frame reader sees it.
+#[derive(Debug)]
+enum Read {
+    /// Protocol bytes.
+    Bytes(bytes_shim::Bytes),
+    /// Nothing for the reader: text, and control frames (tungstenite answers pings itself).
+    Skip,
+    /// The peer closed the connection: a `Close` frame, or the socket already closed.
+    End,
+    /// The transport failed.
+    Failed(io::Error),
+}
+
+fn read_message(message: Result<Message, tokio_tungstenite::tungstenite::Error>) -> Read {
     match message {
-        Ok(Message::Binary(bytes)) => Some(Ok(bytes)),
-        Ok(Message::Close(_)) => None,
-        Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => None,
-        Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)
-        | Err(tokio_tungstenite::tungstenite::Error::AlreadyClosed) => None,
-        Err(e) => Some(Err(io::Error::new(io::ErrorKind::ConnectionAborted, e))),
+        Ok(Message::Binary(bytes)) => Read::Bytes(bytes),
+        Ok(Message::Close(_))
+        | Err(
+            tokio_tungstenite::tungstenite::Error::ConnectionClosed
+            | tokio_tungstenite::tungstenite::Error::AlreadyClosed,
+        ) => Read::End,
+        Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {
+            Read::Skip
+        }
+        Err(e) => Read::Failed(io::Error::new(io::ErrorKind::ConnectionAborted, e)),
     }
 }
 

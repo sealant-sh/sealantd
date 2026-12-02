@@ -731,3 +731,109 @@ async fn unix_socket_frontend_still_serves_health() {
     task.await.expect("join").expect("serve");
     assert!(!path.exists(), "socket file is removed on shutdown");
 }
+
+/// Connect with the good client certificate and see one health request answered.
+async fn connect_healthy(addr: SocketAddr, pki: &Pki, id: &str) -> (Ws, Vec<u8>) {
+    let mut ws = connect(
+        addr,
+        &pki.ca_pem,
+        Some((&pki.client_pem, &pki.client_key_pem)),
+        CONTROL_PATH,
+    )
+    .await
+    .expect("connect");
+    let mut buffer = Vec::new();
+    send(&mut ws, &health(id)).await;
+    let response = recv_response(&mut ws, &mut buffer).await;
+    assert_eq!(response.request_id, RequestId::new(id));
+    (ws, buffer)
+}
+
+/// Whether a new client gets a health request answered within `within`, retrying while the
+/// one connection the listener allows is still taken.
+async fn a_new_client_is_served(addr: SocketAddr, pki: &Pki, within: Duration) -> bool {
+    tokio::time::timeout(within, async {
+        loop {
+            if let Ok(mut ws) = connect(
+                addr,
+                &pki.ca_pem,
+                Some((&pki.client_pem, &pki.client_key_pem)),
+                CONTROL_PATH,
+            )
+            .await
+            {
+                let mut buffer = Vec::new();
+                send(&mut ws, &health("req_next")).await;
+                if let Some(ServerMessage::Response(_)) = recv(&mut ws, &mut buffer).await {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn a_close_frame_ends_the_connection() {
+    let pki = pki();
+    let mut config = config_for(&pki);
+    config.max_connections = 1;
+    let (addr, shutdown, task) = start(service(), config).await;
+
+    let (mut ws, _) = connect_healthy(addr, &pki, "req_first").await;
+    // The client says it is done but keeps its socket open: the daemon must end the connection,
+    // and so free its one slot, on the Close alone.
+    ws.send(Message::Close(None)).await.expect("close");
+    assert!(
+        a_new_client_is_served(addr, &pki, Duration::from_secs(5)).await,
+        "the closed connection still holds the slot"
+    );
+    drop(ws);
+    let _ = shutdown.send(true);
+    task.await.expect("serve task");
+}
+
+fn quick_liveness(pki: &Pki) -> WssConfig {
+    let mut config = config_for(pki);
+    config.max_connections = 1;
+    config.ping_interval = Duration::from_millis(100);
+    config.idle_timeout = Duration::from_millis(300);
+    config
+}
+
+#[tokio::test]
+async fn a_peer_that_answers_nothing_is_dropped() {
+    let pki = pki();
+    let (addr, shutdown, task) = start(service(), quick_liveness(&pki)).await;
+
+    // The client stops reading, so it answers no ping: as a peer whose host vanished.
+    let (ws, _) = connect_healthy(addr, &pki, "req_first").await;
+    assert!(
+        a_new_client_is_served(addr, &pki, Duration::from_secs(5)).await,
+        "a silent connection still holds the slot"
+    );
+    drop(ws);
+    let _ = shutdown.send(true);
+    task.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn a_peer_that_answers_pings_stays_connected() {
+    let pki = pki();
+    let (addr, shutdown, task) = start(service(), quick_liveness(&pki)).await;
+
+    let (mut ws, mut buffer) = connect_healthy(addr, &pki, "req_first").await;
+    // Reading answers the daemon's pings; nothing else arrives for many idle timeouts.
+    let quiet = tokio::time::timeout(Duration::from_millis(1500), recv(&mut ws, &mut buffer)).await;
+    assert!(
+        quiet.is_err(),
+        "the connection ended or sent something: {quiet:?}"
+    );
+    send(&mut ws, &health("req_later")).await;
+    let response = recv_response(&mut ws, &mut buffer).await;
+    assert_eq!(response.request_id, RequestId::new("req_later"));
+    let _ = shutdown.send(true);
+    task.await.expect("serve task");
+}

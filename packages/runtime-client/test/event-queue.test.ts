@@ -21,10 +21,12 @@ class MockConn extends Duplex {
   _write(_chunk: Buffer, _enc: BufferEncoding, cb: (e?: Error | null) => void): void {
     cb();
   }
-  event(sequence: number, critical = false): void {
+  event(sequence: number, critical = false, output = 0): void {
     const payload = critical
       ? { case: "processExited" as const, value: { exitCode: 0 } }
-      : { case: "runtimeHeartbeat" as const, value: {} };
+      : output > 0
+        ? { case: "ioChunk" as const, value: { content: new Uint8Array(output) } }
+        : { case: "runtimeHeartbeat" as const, value: {} };
     const message = create(ServerMessageSchema, {
       message: {
         case: "event",
@@ -122,7 +124,29 @@ test("a lag that may have lost a critical event throws at that point, also to a 
   client.close();
 });
 
+test("unread events stop at the byte bound too, however few they are", async () => {
+  const conn = new MockConn();
+  // Room for two 4 KiB chunks of output, though the count bound allows thousands.
+  const client = SealantClient.fromStream(conn, { maxQueuedEventBytes: 10 * 1024 });
+  for (let seq = 1; seq <= 5; seq++) conn.event(seq, false, 4096);
+  await tick();
+
+  const events = client.events();
+  assert.deepEqual(await read(events, 2), [1n, 2n]);
+  await assert.rejects(events.next(), (error: unknown) => {
+    assert.ok(error instanceof EventsLaggedError);
+    assert.equal(error.source, "client");
+    assert.equal(error.missed, 3n);
+    return true;
+  });
+  // Reading frees the room again.
+  conn.event(6, false, 4096);
+  assert.deepEqual(await read(client.events(), 1), [6n]);
+  client.close();
+});
+
 test("a bound that is not a positive integer is refused", () => {
   const conn = new MockConn();
   assert.throws(() => SealantClient.fromStream(conn, { maxQueuedEvents: 0 }), RangeError);
+  assert.throws(() => SealantClient.fromStream(conn, { maxQueuedEventBytes: 0 }), RangeError);
 });
