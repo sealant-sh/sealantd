@@ -37,7 +37,7 @@ pub use bytes::Base64Bytes;
 pub use command::*;
 pub use convert::{
     WireError, decode_client, decode_event, decode_server, encode_client, encode_event,
-    encode_server,
+    encode_server, salvage_request_id,
 };
 pub use error::{ControlError, ControlErrorCode};
 pub use event::*;

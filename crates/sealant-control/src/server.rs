@@ -1,18 +1,24 @@
 //! Connection acceptance and per-connection request/event pumping.
 
+use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use sealant_protocol::{
-    ClientMessage, Command, ControlError, ControlErrorCode, ControlRequest, ControlResponse,
-    RequestId, ResponseOutcome, SCHEMA_VERSION, ServerMessage, StreamFrame, decode_client,
-    encode_server,
+    ChannelId, ClientMessage, Command, ControlError, ControlErrorCode, ControlRequest,
+    ControlResponse, ProcessId, RequestId, ResponseOutcome, SCHEMA_VERSION, ServerMessage,
+    SessionId, StreamEnd, StreamFrame, StreamPayload, decode_client, encode_server,
+    salvage_request_id,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -23,6 +29,23 @@ use crate::service::{
 
 /// Per-connection outbound queue capacity (responses + forwarded events).
 pub const OUTBOUND_CAPACITY: usize = 256;
+
+/// How long the reader waits for room in one channel's inbound queue before it closes that
+/// channel. The protocol has no credits, so a full queue holding the reader is the connection's
+/// flow control: a slow far end slows the whole connection, as before. One that takes nothing
+/// for this long has stopped reading, and only its channel is closed.
+pub const INBOUND_STALL: Duration = Duration::from_secs(10);
+
+/// The most requests one connection runs beside its reader at once. Past it a request is
+/// answered `queue-full` at once, rather than the reader waiting for room.
+pub const MAX_REQUESTS_BESIDE: usize = 256;
+
+/// How long the event forwarder goes on sending once the connection closes, so what was
+/// published just before (a process's last events) still goes out...
+const EVENT_DRAIN: Duration = Duration::from_millis(250);
+
+/// ...while events keep coming at least this often.
+const EVENT_DRAIN_QUIET: Duration = Duration::from_millis(25);
 
 /// Errors that terminate a connection.
 #[derive(Debug, thiserror::Error)]
@@ -46,8 +69,8 @@ async fn write_message<W: AsyncWrite + Unpin>(
 /// A decoded inbound frame: a request to dispatch, an inbound stream frame to route, or an immediate
 /// error response (boxed, as it is far larger than the other arms).
 ///
-/// A malformed Protobuf frame cannot yield a correlated `requestId` (unlike the old salvageable
-/// JSON), so it is answered with an `unknown` request id.
+/// A request whose command or arguments fail to parse is answered with its own request id, so
+/// its caller is not left waiting; bytes that are not a request at all get an `unknown` one.
 enum Inbound {
     Request(sealant_protocol::ControlRequest),
     Stream(StreamFrame),
@@ -73,7 +96,7 @@ fn decode_inbound(body: &[u8]) -> Inbound {
         }
         Ok(ClientMessage::Stream(frame)) => Inbound::Stream(frame),
         Err(e) => Inbound::Error(Box::new(ControlResponse::error(
-            RequestId::new("unknown"),
+            salvage_request_id(body).unwrap_or_else(|| RequestId::new("unknown")),
             ControlError::invalid_json(e.to_string()),
         ))),
     }
@@ -159,20 +182,228 @@ async fn handle_traced<S: ControlService>(
     response
 }
 
+/// Where the reader runs a request.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// In the reader loop: quick, and never waiting on a peer.
+    Inline,
+    /// Beside the loop, in no particular order: a forward's dial, the spooled backlog, dotfiles.
+    Beside,
+    /// Beside the loop, in order behind the lane's earlier requests.
+    Lane(LaneKey),
+}
+
+/// Requests that must keep their order run one after another in a lane of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LaneKey {
+    /// Writes to one process's stdin, and its close.
+    Process(ProcessId),
+    /// Writes to one session's input.
+    Session(SessionId),
+    /// Captures, and the graceful shutdown with its final capture.
+    Capture,
+}
+
+impl LaneKey {
+    /// Whether the lane gives up its requests when the connection closes. A write can wait for
+    /// as long as its target takes no input, and nobody reads its answer once the peer is gone;
+    /// a capture's or a shutdown's is still sent.
+    fn ends_with_connection(&self) -> bool {
+        !matches!(self, Self::Capture)
+    }
+}
+
+/// Where `command` runs. Anything that can wait on a process, a far end or the disk runs beside
+/// the reader, so the connection's other channels and requests are never held behind it.
+fn route(command: &Command) -> Route {
+    match command {
+        Command::OpenForward(_)
+        | Command::EventsReplaySpooled
+        | Command::EventsClaimSpooled
+        | Command::DotfilesApply(_) => Route::Beside,
+        Command::WriteStdin(args) => match (&args.process_id, &args.session_id) {
+            (Some(process_id), None) => Route::Lane(LaneKey::Process(process_id.clone())),
+            (None, Some(session_id)) => Route::Lane(LaneKey::Session(session_id.clone())),
+            // Refused at once.
+            _ => Route::Inline,
+        },
+        Command::CloseStdin { process_id } => Route::Lane(LaneKey::Process(process_id.clone())),
+        Command::CaptureNow { .. }
+        | Command::CaptureFlush { .. }
+        | Command::CaptureReplan
+        | Command::RuntimeGracefulShutdown { .. } => Route::Lane(LaneKey::Capture),
+        _ => Route::Inline,
+    }
+}
+
+/// One request run beside the reader, holding its place among the connection's in-flight ones.
+type Job = (ControlRequest, OwnedSemaphorePermit);
+
+struct Lane {
+    jobs: mpsc::UnboundedSender<Job>,
+    /// Requests sent to the lane and not yet answered. Only the reader adds to it.
+    unfinished: Arc<AtomicUsize>,
+}
+
+/// The requests one connection runs beside its reader.
+struct Beside<S> {
+    service: Arc<S>,
+    conn: ConnHandle,
+    tasks: JoinSet<()>,
+    lanes: HashMap<LaneKey, Lane>,
+    permits: Arc<Semaphore>,
+}
+
+impl<S: ControlService> Beside<S> {
+    fn new(service: Arc<S>, conn: ConnHandle) -> Self {
+        Self {
+            service,
+            conn,
+            tasks: JoinSet::new(),
+            lanes: HashMap::new(),
+            permits: Arc::new(Semaphore::new(MAX_REQUESTS_BESIDE)),
+        }
+    }
+
+    /// Start `request` beside the reader, in its lane when it has one. Hands back its id when
+    /// the connection already runs as many as it may.
+    fn start(&mut self, request: ControlRequest, lane: Option<LaneKey>) -> Result<(), RequestId> {
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            return Err(request.request_id);
+        };
+        let Some(key) = lane else {
+            let (service, conn) = (self.service.clone(), self.conn.clone());
+            self.tasks.spawn(async move {
+                let response = handle_traced(service.as_ref(), request, &conn).await;
+                let _ = conn.out_tx.send(ServerMessage::Response(response)).await;
+                drop(permit);
+            });
+            return Ok(());
+        };
+        let lane = self.lane(key);
+        lane.unfinished.fetch_add(1, Ordering::AcqRel);
+        // The lane's task holds the receiver until its sender is dropped.
+        let _ = lane.jobs.send((request, permit));
+        Ok(())
+    }
+
+    fn lane(&mut self, key: LaneKey) -> &Lane {
+        if !self.lanes.contains_key(&key) {
+            // A lane with nothing left to run ends here, so only busy lanes stay: dropping its
+            // sender ends its task, and nothing waits in it to be lost.
+            self.lanes
+                .retain(|_, lane| lane.unfinished.load(Ordering::Acquire) > 0);
+            let (jobs, mut queued) = mpsc::unbounded_channel::<Job>();
+            let unfinished = Arc::new(AtomicUsize::new(0));
+            let left = unfinished.clone();
+            let (service, conn) = (self.service.clone(), self.conn.clone());
+            let ends_with_connection = key.ends_with_connection();
+            self.tasks.spawn(async move {
+                while let Some((request, permit)) = queued.recv().await {
+                    let handled = handle_traced(service.as_ref(), request, &conn);
+                    let response = if ends_with_connection {
+                        tokio::select! {
+                            biased;
+                            () = conn.closed.cancelled() => break,
+                            response = handled => response,
+                        }
+                    } else {
+                        handled.await
+                    };
+                    let _ = conn.out_tx.send(ServerMessage::Response(response)).await;
+                    left.fetch_sub(1, Ordering::AcqRel);
+                    drop(permit);
+                }
+            });
+            self.lanes.insert(key.clone(), Lane { jobs, unfinished });
+        }
+        &self.lanes[&key]
+    }
+
+    /// Wait for every request still running: the reader has stopped, so no lane takes more.
+    async fn finish(mut self) {
+        self.lanes.clear();
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+/// The answer to a request the connection had no room to run.
+fn busy(request_id: RequestId) -> ControlResponse {
+    ControlResponse::error(
+        request_id,
+        ControlError::new(
+            ControlErrorCode::QueueFull,
+            format!(
+                "this connection already runs {MAX_REQUESTS_BESIDE} requests; wait for some of \
+                 them to be answered"
+            ),
+        ),
+    )
+}
+
 /// Route one inbound stream frame from the gateway to the registered far-end sink. `Data`/
 /// `WindowUpdate` are forwarded; an `End` forwards then deregisters (half-close). Unknown channels
 /// are dropped silently (the channel may have already torn down).
-async fn route_inbound_stream(channels: &ChannelRegistry, frame: StreamFrame) {
-    use sealant_protocol::StreamPayload;
-    let is_end = matches!(frame.payload, StreamPayload::End(_));
-    let sink = channels.lock().await.get(&frame.channel_id).cloned();
-    if let Some(sink) = sink {
-        // Awaiting send applies inbound backpressure toward the gateway via the bounded queue.
-        let _ = sink.send(frame.payload).await;
+///
+/// A channel whose queue is full holds the reader, which is the connection's flow control, but
+/// only while its far end takes something: one that takes nothing for `stall` is closed on its
+/// own ([`close_stalled`]), and the reader goes on with the connection's other frames.
+async fn route_inbound_stream(conn: &ConnHandle, frame: StreamFrame, stall: Duration) {
+    let StreamFrame {
+        channel_id,
+        payload,
+        ..
+    } = frame;
+    let is_end = matches!(payload, StreamPayload::End(_));
+    let sink = conn.channels.lock().await.get(&channel_id).cloned();
+    if let Some(sink) = sink
+        && let Err(TrySendError::Full(payload)) = sink.try_send(payload)
+    {
+        let mut shutdown = conn.shutdown.clone();
+        let took = tokio::select! {
+            // A far end that is gone (the send fails) takes nothing more anyway.
+            sent = tokio::time::timeout(stall, sink.send(payload)) => sent.is_ok(),
+            // The connection is ending: nothing is waited for.
+            _ = shutdown.wait_for(|stop| *stop) => return,
+        };
+        if !took {
+            close_stalled(conn, &channel_id, stall).await;
+            return;
+        }
     }
     if is_end {
-        channels.lock().await.remove(&frame.channel_id);
+        conn.channels.lock().await.remove(&channel_id);
     }
+}
+
+/// Close one channel whose far end stopped taking its input: run its closer (which ends its
+/// pumps and, for an exec, its process), forget its sink, and tell the client why with an `End`.
+async fn close_stalled(conn: &ConnHandle, channel_id: &ChannelId, stall: Duration) {
+    tracing::warn!(
+        channel = %channel_id,
+        "closing a channel whose far end took none of its input for {stall:?}"
+    );
+    conn.channels.lock().await.remove(channel_id);
+    let closer = conn.closers.lock().await.remove(channel_id);
+    if let Some(closer) = closer {
+        closer();
+    }
+    let end = StreamFrame::end(
+        channel_id.clone(),
+        u64::MAX,
+        StreamEnd {
+            error: Some(format!(
+                "closed: its far end took none of its input for {} s",
+                stall.as_secs()
+            )),
+            ..StreamEnd::default()
+        },
+    );
+    // Sent beside the reader: a client that is not reading must not hold it a second time.
+    let out_tx = conn.out_tx.clone();
+    tokio::spawn(async move {
+        let _ = out_tx.send(ServerMessage::Stream(end)).await;
+    });
 }
 
 /// Drive one connection: read requests, dispatch, and pump responses + telemetry events.
@@ -228,14 +459,17 @@ pub async fn handle_connection<S, R, W>(
     let mut events = service.subscribe_events();
     let event_tx = out_tx.clone();
     let stop_events = conn.stop_events.clone();
-    let forwarder = tokio::spawn(async move {
+    let draining = CancellationToken::new();
+    let drain = draining.clone();
+    let mut forwarder = tokio::spawn(async move {
         loop {
             let received = tokio::select! {
                 biased;
-                () = stop_events.notified() => break,
+                () = stop_events.notified() => return,
+                () = drain.cancelled() => break,
                 received = events.recv() => received,
             };
-            let Some(delivery) = received else { break };
+            let Some(delivery) = received else { return };
             if let sealant_protocol::EventDelivery::Lagged(lagged) = &delivery {
                 tracing::warn!(
                     missed = lagged.missed,
@@ -245,19 +479,31 @@ pub async fn handle_connection<S, R, W>(
                 );
             }
             if event_tx.send(delivery.into()).await.is_err() {
-                break;
+                return;
+            }
+        }
+        // The connection is closing. What was published just before (a process's last events)
+        // still goes out, for as long as events keep coming, up to `EVENT_DRAIN`.
+        let deadline = Instant::now() + EVENT_DRAIN;
+        loop {
+            let quiet = (Instant::now() + EVENT_DRAIN_QUIET).min(deadline);
+            let Ok(Some(delivery)) = tokio::time::timeout_at(quiet, events.recv()).await else {
+                return;
+            };
+            let sent = tokio::time::timeout_at(deadline, event_tx.send(delivery.into())).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                return;
             }
         }
     });
 
-    // Reader loop runs in the current task. A forward's open can wait on a dial for seconds, and
-    // the spooled backlog can be long, so they run beside the loop, which keeps reading the
-    // connection's other frames and its close.
-    let mut beside = JoinSet::new();
+    // Reader loop runs in the current task. Anything that can wait on a process, a far end or the
+    // disk runs beside it, so the loop keeps reading the connection's other frames and its close.
+    let mut beside = Beside::new(service.clone(), conn.clone());
     let mut frames = FrameReader::new(reader, max_frame_bytes);
     loop {
         tokio::select! {
-            Some(_) = beside.join_next(), if !beside.is_empty() => {}
+            Some(_) = beside.tasks.join_next(), if !beside.tasks.is_empty() => {}
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -269,33 +515,32 @@ pub async fn handle_connection<S, R, W>(
                 match frame {
                     Ok(Some(body)) => {
                         match decode_inbound(&body) {
-                            // A forward's dial, and the spooled backlog, which can be long.
-                            Inbound::Request(request)
-                                if matches!(
-                                    request.command,
-                                    Command::OpenForward(_)
-                                        | Command::EventsReplaySpooled
-                                        | Command::EventsClaimSpooled
-                                ) =>
-                            {
-                                let (service, conn) = (service.clone(), conn.clone());
-                                beside.spawn(async move {
-                                    let response =
-                                        handle_traced(service.as_ref(), request, &conn).await;
-                                    let _ = conn.out_tx.send(ServerMessage::Response(response)).await;
-                                });
-                            }
                             Inbound::Request(request) => {
-                                let response =
-                                    handle_traced(service.as_ref(), request, &conn).await;
-                                if out_tx.send(ServerMessage::Response(response)).await.is_err() {
+                                let lane = match route(&request.command) {
+                                    Route::Inline => {
+                                        let response =
+                                            handle_traced(service.as_ref(), request, &conn).await;
+                                        if out_tx.send(ServerMessage::Response(response)).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Route::Beside => None,
+                                    Route::Lane(key) => Some(key),
+                                };
+                                if let Err(request_id) = beside.start(request, lane)
+                                    && out_tx
+                                        .send(ServerMessage::Response(busy(request_id)))
+                                        .await
+                                        .is_err()
+                                {
                                     break;
                                 }
                             }
                             // Inbound bytes/credits/close from the gateway: route to the far end.
                             // This never produces a response frame.
                             Inbound::Stream(frame) => {
-                                route_inbound_stream(&channels, frame).await;
+                                route_inbound_stream(&conn, frame, INBOUND_STALL).await;
                             }
                             Inbound::Error(error_response) => {
                                 if out_tx.send(ServerMessage::Response(*error_response)).await.is_err() {
@@ -330,12 +575,13 @@ pub async fn handle_connection<S, R, W>(
     // runtime map entry — so an idle forward whose outbound pump is blocked on read() (and would
     // otherwise never observe the closed out_tx) is killed and unregistered, not leaked. We run the
     // closers before clearing the inbound-sink registry; clearing the latter then ends any inbound
-    // pump that the closer did not already abort. Dropping out_tx + aborting the forwarder closes the
-    // outbound queue so the writer drains and exits.
-    // Requests still running give up first, so one that opened a channel has registered its
-    // closer before the closers run.
+    // pump that the closer did not already abort. Dropping out_tx and letting the forwarder drain
+    // closes the outbound queue so the writer drains and exits.
+    // Requests still running give up first (a write to a target that takes no input) or finish (a
+    // capture, a shutdown), so one that opened a channel has registered its closer before the
+    // closers run.
     conn.closed.cancel();
-    while beside.join_next().await.is_some() {}
+    beside.finish().await;
     let drained: Vec<_> = closers.lock().await.drain().map(|(_, c)| c).collect();
     for closer in drained {
         closer();
@@ -343,7 +589,15 @@ pub async fn handle_connection<S, R, W>(
     channels.lock().await.clear();
     drop(conn);
     drop(out_tx);
-    forwarder.abort();
+    draining.cancel();
+    // The forwarder stops itself within `EVENT_DRAIN` once past a send; this only bounds a send
+    // a peer that reads nothing holds.
+    if tokio::time::timeout(EVENT_DRAIN * 2, &mut forwarder)
+        .await
+        .is_err()
+    {
+        forwarder.abort();
+    }
     let _ = writer_task.await;
 }
 
@@ -873,5 +1127,308 @@ mod tests {
             .await
             .expect("handle_connection should return after teardown")
             .expect("join");
+    }
+
+    /// Writes to `p_stuck` never finish, as for a process that takes no input. Other writes
+    /// record their first byte when they finish, the lower bytes slower, so writes run out of
+    /// order would record out of order. `listSessions` opens `chan_stuck`, whose far end takes
+    /// one frame and then nothing.
+    struct SlowService {
+        events: broadcast::Sender<EventEnvelope>,
+        written: std::sync::Mutex<Vec<u8>>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        stuck: Mutex<Option<mpsc::Receiver<StreamPayload>>>,
+    }
+
+    impl SlowService {
+        fn new() -> Arc<Self> {
+            let (events, _) = broadcast::channel(16);
+            Arc::new(Self {
+                events,
+                written: std::sync::Mutex::new(Vec::new()),
+                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                stuck: Mutex::new(None),
+            })
+        }
+    }
+
+    impl ControlService for SlowService {
+        async fn handle_on_connection(
+            &self,
+            request: ControlRequest,
+            conn: &ConnHandle,
+        ) -> ControlResponse {
+            match request.command {
+                Command::WriteStdin(args) => {
+                    if args.process_id == Some(ProcessId::new("p_stuck")) {
+                        std::future::pending::<()>().await;
+                    }
+                    let first = args.data.as_slice()[0];
+                    tokio::time::sleep(Duration::from_millis(100 - u64::from(first) * 10)).await;
+                    self.written.lock().expect("written").push(first);
+                    ControlResponse::accepted(request.request_id)
+                }
+                Command::ListSessions => {
+                    let (inbound, held) = mpsc::channel(1);
+                    *self.stuck.lock().await = Some(held);
+                    conn.register_channel(ChannelId::new("chan_stuck"), inbound)
+                        .await;
+                    let closed = self.closed.clone();
+                    conn.register_closer(
+                        ChannelId::new("chan_stuck"),
+                        Box::new(move || closed.store(true, std::sync::atomic::Ordering::SeqCst)),
+                    )
+                    .await;
+                    ControlResponse::accepted(request.request_id)
+                }
+                _ => ControlResponse::accepted(request.request_id),
+            }
+        }
+        type Events = BroadcastEvents;
+        fn subscribe_events(&self) -> BroadcastEvents {
+            self.events.subscribe().into()
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            64 * 1024
+        }
+    }
+
+    async fn request(client: &mut tokio::io::DuplexStream, id: &str, command: Command) {
+        let request = ControlRequest::new(RequestId::new(id), command);
+        let body = encode_client(&ClientMessage::Request(request));
+        write_frame(client, &body, 64 * 1024).await.expect("write");
+    }
+
+    fn write_stdin(process: &str, byte: u8) -> Command {
+        Command::WriteStdin(sealant_protocol::WriteStdinArgs {
+            process_id: Some(ProcessId::new(process)),
+            session_id: None,
+            data: vec![byte].into(),
+        })
+    }
+
+    async fn data(client: &mut tokio::io::DuplexStream, channel: &str) {
+        let frame = StreamFrame::data(ChannelId::new(channel), 0, vec![7u8; 16]);
+        let body = encode_client(&ClientMessage::Stream(frame));
+        write_frame(client, &body, 64 * 1024).await.expect("write");
+    }
+
+    /// Read until a response to every id in `ids` has come; returns the ids in arrival order.
+    async fn answers(client: &mut tokio::io::DuplexStream, ids: &[&str]) -> Vec<String> {
+        let mut seen = Vec::new();
+        while seen.len() < ids.len() {
+            if let ServerMessage::Response(r) = read(client).await {
+                assert!(r.is_ok(), "{r:?}");
+                seen.push(r.request_id.as_str().to_owned());
+            }
+        }
+        seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_to_a_process_that_takes_no_input_holds_up_nothing_else() {
+        let service = SlowService::new();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(
+            service.clone(),
+            server_read,
+            server_write,
+            sd_rx,
+        ));
+
+        request(&mut client, "w_stuck", write_stdin("p_stuck", 0)).await;
+        for byte in 0..3u8 {
+            request(&mut client, &format!("w{byte}"), write_stdin("p_ok", byte)).await;
+        }
+        request(&mut client, "health", Command::RuntimeHealth).await;
+        let seen = tokio::time::timeout(
+            Duration::from_secs(60),
+            answers(&mut client, &["health", "w0", "w1", "w2"]),
+        )
+        .await
+        .expect("a stuck write must not hold up the connection");
+        assert_eq!(
+            seen[0], "health",
+            "a quick request is not queued behind writes"
+        );
+        // Writes to one process keep the order they were sent in.
+        assert_eq!(*service.written.lock().expect("written"), vec![0, 1, 2]);
+
+        // The stuck write is given up with the connection, which still ends.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), conn)
+            .await
+            .expect("handle_connection returns")
+            .expect("join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_whose_far_end_stopped_reading_is_closed_alone() {
+        let service = SlowService::new();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(
+            service.clone(),
+            server_read,
+            server_write,
+            sd_rx,
+        ));
+        request(&mut client, "open", Command::ListSessions).await;
+        answers(&mut client, &["open"]).await;
+
+        // The far end takes one frame; the rest wait.
+        let started = tokio::time::Instant::now();
+        for _ in 0..3 {
+            data(&mut client, "chan_stuck").await;
+        }
+        request(&mut client, "health", Command::RuntimeHealth).await;
+        let mut end = None;
+        let mut health = false;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while end.is_none() || !health {
+                match read(&mut client).await {
+                    ServerMessage::Response(r) if r.request_id == RequestId::new("health") => {
+                        health = true;
+                    }
+                    ServerMessage::Stream(StreamFrame {
+                        channel_id,
+                        payload: StreamPayload::End(e),
+                        ..
+                    }) if channel_id == ChannelId::new("chan_stuck") => end = Some(e),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a stalled channel must not hold up the connection for good");
+        let waited = started.elapsed();
+        assert!(
+            waited >= INBOUND_STALL && waited < INBOUND_STALL + Duration::from_secs(1),
+            "held for {waited:?}"
+        );
+        let end = end.expect("end");
+        assert!(end.error.is_some(), "the End says why: {end:?}");
+        assert!(
+            service.closed.load(std::sync::atomic::Ordering::SeqCst),
+            "the channel's closer ran"
+        );
+
+        // Frames still in flight for the closed channel are dropped, and hold nothing up.
+        data(&mut client, "chan_stuck").await;
+        let again = tokio::time::Instant::now();
+        request(&mut client, "health2", Command::RuntimeHealth).await;
+        answers(&mut client, &["health2"]).await;
+        assert!(again.elapsed() < Duration::from_secs(1));
+
+        drop(client);
+        let _ = conn.await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_fails_to_parse_is_answered_with_its_own_id() {
+        let (events_tx, _) = broadcast::channel(16);
+        let service = Arc::new(MockService { events: events_tx });
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(service, server_read, server_write, sd_rx));
+
+        // ClientMessage { request: ControlRequest { request_id: "req_bad" } }, with no command.
+        let mut body = vec![0x0a, 0x09, 0x12, 0x07];
+        body.extend_from_slice(b"req_bad");
+        write_frame(&mut client, &body, 4096).await.expect("write");
+        match read_small(&mut client).await {
+            ServerMessage::Response(r) => {
+                assert_eq!(r.request_id, RequestId::new("req_bad"));
+                assert!(!r.is_ok());
+            }
+            other => panic!("expected an error response, got {other:?}"),
+        }
+        drop(client);
+        let _ = conn.await;
+    }
+
+    async fn read_small(client: &mut tokio::io::DuplexStream) -> ServerMessage {
+        let body = read_frame(client, 4096).await.expect("r").expect("s");
+        sealant_protocol::decode_server(&body).expect("de")
+    }
+
+    /// Publishes an event, then answers.
+    struct PublishingService {
+        events: broadcast::Sender<EventEnvelope>,
+    }
+
+    impl ControlService for PublishingService {
+        async fn handle_on_connection(
+            &self,
+            request: ControlRequest,
+            _conn: &ConnHandle,
+        ) -> ControlResponse {
+            let _ = self.events.send(heartbeat(9));
+            ControlResponse::accepted(request.request_id)
+        }
+        type Events = BroadcastEvents;
+        fn subscribe_events(&self) -> BroadcastEvents {
+            self.events.subscribe().into()
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            64 * 1024
+        }
+    }
+
+    #[tokio::test]
+    async fn events_published_just_before_the_connection_closes_still_go_out() {
+        use tokio::io::AsyncWriteExt as _;
+        let (events, _) = broadcast::channel(16);
+        let service = Arc::new(PublishingService { events });
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(service, server_read, server_write, sd_rx));
+        tokio::task::yield_now().await;
+
+        // The client asks, then stops writing at once: the connection closes right after the
+        // answer, with the event just published.
+        request(&mut client, "last", Command::RuntimeHealth).await;
+        client.shutdown().await.expect("shutdown");
+        let mut event = false;
+        while let Ok(Some(body)) = read_frame(&mut client, 64 * 1024).await {
+            if let ServerMessage::Event(e) = sealant_protocol::decode_server(&body).expect("de") {
+                event |= e.sequence == Sequence(9);
+            }
+        }
+        assert!(event, "the last event was dropped");
+        let _ = conn.await;
+    }
+
+    #[tokio::test]
+    async fn past_its_limit_a_connection_answers_queue_full_at_once() {
+        let service = SlowService::new();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(service, server_read, server_write, sd_rx));
+        for i in 0..MAX_REQUESTS_BESIDE {
+            request(&mut client, &format!("w{i}"), write_stdin("p_stuck", 0)).await;
+        }
+        request(&mut client, "one_more", write_stdin("p_stuck", 0)).await;
+        match tokio::time::timeout(Duration::from_secs(5), read(&mut client))
+            .await
+            .expect("answered at once")
+        {
+            ServerMessage::Response(r) => {
+                assert_eq!(r.request_id, RequestId::new("one_more"));
+                let ResponseOutcome::Error { error } = r.outcome else {
+                    panic!("expected an error");
+                };
+                assert_eq!(error.code, ControlErrorCode::QueueFull);
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        drop(client);
+        let _ = conn.await;
     }
 }

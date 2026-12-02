@@ -54,6 +54,12 @@ export interface ChannelOptions {
    * what it holds and fails with {@link ChannelOverflowError}, rather than grow without bound.
    */
   maxInboundBytes?: number;
+  /**
+   * `false` for a channel sealantd takes no input on, such as an attached exec without `stdin`:
+   * `write` throws rather than send bytes nothing reads, and closing the channel sends no `End`.
+   * Default `true`.
+   */
+  writable?: boolean;
 }
 
 /**
@@ -108,6 +114,8 @@ export class Channel implements AsyncIterable<Uint8Array> {
   /** Outbound half-closed: we have sent our `StreamEnd`; `write` is now rejected.
    * Inbound delivery is unaffected — this is the SSH-style half-close. */
   #outboundClosed = false;
+  /** sealantd takes no input on this channel ({@link ChannelOptions.writable}). */
+  #readOnly: boolean;
   /** Fully closed: both halves are done. Inbound iterator completes and `closed` resolves. */
   #closed = false;
   #close?: ChannelClose;
@@ -126,6 +134,8 @@ export class Channel implements AsyncIterable<Uint8Array> {
     this.channelId = channelId;
     this.#transport = transport;
     this.#maxInboundBytes = max;
+    this.#readOnly = options.writable === false;
+    this.#outboundClosed = this.#readOnly;
     this.closed = new Promise((resolve) => {
       this.#resolveClosed = resolve;
     });
@@ -207,8 +217,10 @@ export class Channel implements AsyncIterable<Uint8Array> {
    * half has been closed (via `end()`/`destroy()`) or the channel is fully closed.
    *
    * Returns `false` when the connection's outbound buffer is full, as Node's `write()` does: the
-   * bytes are queued, and a writer that respects backpressure awaits {@link Channel.drained}. */
+   * bytes are queued, and a writer that respects backpressure awaits {@link Channel.drained}.
+   * Throws on a channel that takes no input ({@link ChannelOptions.writable}). */
   write(data: Uint8Array): boolean {
+    if (this.#readOnly) throw new Error(`channel ${this.channelId} takes no input`);
     if (this.#outboundClosed) throw new Error(`channel ${this.channelId} outbound is closed`);
     return this.#transport.sendData(this.channelId, data);
   }
@@ -238,7 +250,8 @@ export class Channel implements AsyncIterable<Uint8Array> {
    * Full local teardown: half-close the outbound direction if it is still open, then close inbound
    * too and resolve `closed` as `local`. Use this for a real abort/teardown where you do not intend
    * to keep reading the daemon's remaining output. For normal completion prefer `end()` and let the
-   * remote `StreamEnd` close the channel.
+   * remote `StreamEnd` close the channel. On a channel a `SealantClient` opened, the client
+   * then also detaches or closes it on sealantd, and drops what sealantd still sends for it.
    *
    * Inbound bytes still queued are dropped, also on a channel the remote end already closed, so
    * they no longer count against a forward connection's high-water mark.

@@ -169,6 +169,33 @@ test("captures binary-unsafe output exactly (NUL and high bytes, native protobuf
   }
 });
 
+test("an attached exec with stdin reads what the client writes on its channel", async () => {
+  const socketPath = uniqueSocket();
+  const { client, child } = await SealantClient.spawn({ binPath, socketPath, workspace: tmpdir() });
+  try {
+    const { channel } = await client.execAttached({ executable: "/bin/cat", stdin: true });
+    channel.write(Buffer.from("typed into cat\n"));
+    // The End closes cat's stdin, so it exits.
+    channel.end();
+    const chunks: Buffer[] = [];
+    for await (const chunk of channel) chunks.push(Buffer.from(chunk));
+    assert.equal(Buffer.concat(chunks).toString(), "typed into cat\n");
+    const cause = await channel.closed;
+    assert.ok(cause.kind === "remote" && cause.end.exitCode === 0, JSON.stringify(cause));
+
+    // Without stdin there is nothing to write to.
+    const { channel: quiet } = await client.execAttached({ executable: "/bin/true" });
+    assert.throws(() => quiet.write(Buffer.from("x")), /takes no input/);
+    await quiet.closed;
+
+    await client.shutdown(200);
+  } finally {
+    client.close();
+    await waitExit(child);
+    rmSync(socketPath, { force: true });
+  }
+});
+
 test("returns a typed control error for an unknown executable", async () => {
   const socketPath = uniqueSocket();
   const { client, child } = await SealantClient.spawn({ binPath, socketPath, workspace: tmpdir() });

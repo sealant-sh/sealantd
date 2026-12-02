@@ -37,6 +37,9 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// - `dotfiles.user`: the dotfiles applier runs as a given user into their home through
 ///   `dotfiles.apply`, which answers once the files are applied and runs `./install.sh` after
 ///   them as a managed process of that user.
+/// - `exec.attach-stdin.v1`: an attached `exec` with `stdin` takes its input from its channel:
+///   each data frame the client writes on it goes to the process's stdin, in order, and the
+///   client's `End` closes it. A daemon without it drops what is written on the channel.
 /// - `exec.user`: `exec` and `openSession` take a `user` ([`sealant_process::identity`]).
 /// - `forward.owner`: `openForward` takes `ownerSessionId` and opens only once that session's
 ///   processes, and no other, hold the connection's far end ([`sealant_network::owner`]),
@@ -69,6 +72,7 @@ pub const SUPPORTS: &[&str] = &[
     "events.lagged.v1",
     "events.spool-ack.v1",
     "events.spool-replay.v1",
+    "exec.attach-stdin.v1",
     "exec.user",
     "forward.owner",
     "process.secret-env.v1",
@@ -206,6 +210,9 @@ fn build_bus(
 /// The composed runtime. Shared via `Arc` and used as the control service.
 /// How long an exec or session still counts as running after it ends, for filesystem attribution.
 const EXECUTION_HOLD_LINGER: Duration = Duration::from_millis(250);
+
+/// Frames an attached exec's stdin feeder holds before the control server waits for it.
+const STDIN_FEED_FRAMES: usize = 64;
 
 #[derive(Debug)]
 pub struct Runtime {
@@ -1825,6 +1832,44 @@ impl Runtime {
         }
     }
 
+    /// The inbound sink of an attached exec's channel: each `Data` frame is written to the
+    /// process's stdin in order, and an `End` closes it. The feeder stops once the process is gone
+    /// or a write fails; a process that stops reading holds its queue, and the control server
+    /// closes the channel when that lasts ([`sealant_control::INBOUND_STALL`]).
+    fn stdin_feeder(
+        &self,
+        process_id: sealant_protocol::ProcessId,
+        channel_id: ChannelId,
+    ) -> tokio::sync::mpsc::Sender<sealant_protocol::StreamPayload> {
+        let (inbound, mut frames) =
+            tokio::sync::mpsc::channel::<sealant_protocol::StreamPayload>(STDIN_FEED_FRAMES);
+        let processes = self.processes.clone();
+        tokio::spawn(async move {
+            while let Some(payload) = frames.recv().await {
+                match payload {
+                    sealant_protocol::StreamPayload::Data { data } => {
+                        if let Err(error) =
+                            processes.write_stdin(&process_id, data.as_slice()).await
+                        {
+                            tracing::debug!(
+                                channel = %channel_id,
+                                %error,
+                                "stopped feeding an attached exec's stdin"
+                            );
+                            break;
+                        }
+                    }
+                    sealant_protocol::StreamPayload::End(_) => {
+                        let _ = processes.close_stdin(&process_id).await;
+                        break;
+                    }
+                    sealant_protocol::StreamPayload::WindowUpdate { .. } => {}
+                }
+            }
+        });
+        inbound
+    }
+
     /// Dispatch the connection-scoped streaming commands (gateway consolidation §1.A/§1.B/§1.C).
     ///
     /// Each open binds a fresh [`ChannelId`] to a byte source and pumps it over `conn.out_tx` with
@@ -1862,6 +1907,7 @@ impl Runtime {
                 let execution_id = args.execution_id.clone();
                 let channel_id = self.idgen.channel_id();
                 let session = self.session_mark(&args);
+                let stdin = args.stdin;
                 match self.processes.exec_tracked(
                     args,
                     Some(rid.clone()),
@@ -1882,6 +1928,13 @@ impl Runtime {
                             }),
                         )
                         .await;
+                        // With `stdin`, what the client writes on the channel is the process's
+                        // input, and its End closes it.
+                        if stdin {
+                            let inbound =
+                                self.stdin_feeder(accepted.process_id.clone(), channel_id.clone());
+                            conn.register_channel(channel_id.clone(), inbound).await;
+                        }
                         ControlResponse::ok_with(
                             rid,
                             CommandResult::ProcessAttached(ProcessAttached {
