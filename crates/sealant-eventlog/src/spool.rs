@@ -108,6 +108,8 @@ struct Faults {
     rename: bool,
     /// Every directory sync fails.
     dir_sync: bool,
+    /// Every segment unlink fails.
+    unlink: bool,
 }
 
 fn segment_name(index: u64) -> String {
@@ -327,8 +329,8 @@ impl Spool {
         while self.total_bytes + record_size > self.config.disk_limit_bytes
             && self.segments.len() > 1
         {
+            self.remove_oldest()?;
             let seg = self.segments.remove(0);
-            fs::remove_file(&seg.path)?;
             self.total_bytes -= seg.bytes;
             evicted += seg.records;
             tracing::warn!(
@@ -338,6 +340,21 @@ impl Spool {
             );
         }
         Ok(evicted)
+    }
+
+    /// Unlink the oldest segment's file. The caller drops it from the inventory only once this
+    /// succeeds, so a failed unlink leaves it listed, its bytes counted, for the next try. A file
+    /// already gone counts as removed.
+    fn remove_oldest(&self) -> io::Result<()> {
+        let path = &self.segments[0].path;
+        #[cfg(test)]
+        if self.faults.unlink {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     fn ensure_active_with_room(&mut self, record_size: u64) -> io::Result<()> {
@@ -548,12 +565,13 @@ impl Spool {
     /// segment is retained. Returns the number of records freed.
     ///
     /// # Errors
-    /// Returns an I/O error if a segment file cannot be removed.
+    /// Returns an I/O error if a segment file cannot be removed. That segment, and every later
+    /// one, stays in the spool for the next ack.
     pub fn ack(&mut self, up_to_sequence: u64) -> io::Result<u64> {
         let mut freed = 0;
         while self.segments.len() > 1 && self.segments[0].max_sequence <= up_to_sequence {
+            self.remove_oldest()?;
             let seg = self.segments.remove(0);
-            fs::remove_file(&seg.path)?;
             self.total_bytes -= seg.bytes;
             freed += seg.records;
         }
@@ -1004,6 +1022,57 @@ mod tests {
         assert_eq!(sequences(&reopened), (1..=13).collect::<Vec<_>>());
         assert_eq!(records[0].1, b"replaced-1".to_vec());
         assert_eq!(records[12].1, b"after".to_vec());
+    }
+
+    /// A segment whose unlink fails stays in the spool, its bytes counted, and the next ack or
+    /// eviction deletes it: none is dropped from the inventory while its file stays on disk.
+    #[test]
+    fn a_segment_that_fails_to_unlink_stays_for_the_next_try() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut spool = Spool::open(config(dir.path().into(), 40, 1 << 30)).expect("open");
+        for i in 1..=10u64 {
+            spool.append(i, i as i64, b"xyz").expect("append");
+        }
+        let segments = spool.segment_count();
+        let bytes = spool.total_bytes();
+        spool.faults.unlink = true;
+        assert!(spool.ack(10).is_err());
+        assert_eq!(spool.segment_count(), segments);
+        assert_eq!(spool.total_bytes(), bytes);
+        spool.faults.unlink = false;
+        assert!(spool.ack(10).expect("ack") > 0);
+        assert_eq!(spool.segment_count(), 1, "the retry deletes them");
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+
+        // Eviction the same way: a failed unlink refuses the append rather than forget the file.
+        let mut spool = Spool::open(config(dir.path().into(), 40, 200)).expect("reopen");
+        for i in 11..=16u64 {
+            spool.append(i, i as i64, b"xyz").expect("append");
+        }
+        let segments = spool.segment_count();
+        spool.faults.unlink = true;
+        let mut refused = false;
+        for i in 17..=30u64 {
+            refused |= spool.append(i, i as i64, b"xyz").is_err();
+        }
+        assert!(refused, "the disk limit is never passed");
+        assert!(spool.segment_count() >= segments);
+        let on_disk: u64 = fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|e| e.expect("entry").metadata().expect("meta").len())
+            .sum();
+        assert_eq!(
+            spool.total_bytes(),
+            on_disk,
+            "every byte on disk is counted"
+        );
+        assert_eq!(
+            spool.segment_count(),
+            fs::read_dir(dir.path()).expect("dir").count()
+        );
+        spool.faults.unlink = false;
+        spool.append(31, 31, b"xyz").expect("append");
+        assert!(spool.total_bytes() <= 200);
     }
 
     #[test]

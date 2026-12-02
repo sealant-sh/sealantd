@@ -162,6 +162,10 @@ fn a_recovery_reboot_on_its_own_disk_saves_it_and_a_second_is_refused() {
             "SEALANT_SESSION_JOURNAL_DIR",
             &base.join("journals").display().to_string(),
         ),
+        (
+            "SEALANT_SPOOL_DIR",
+            &base.join("spool").display().to_string(),
+        ),
         ("SEALANT_OS_FAMILY", "fedora"),
         ("SEALANT_SHUTDOWN_GRACE_MS", "2000"),
         (

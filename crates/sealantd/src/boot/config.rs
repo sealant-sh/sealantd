@@ -25,6 +25,10 @@ const DEFAULT_CONTROL_SOCKET: &str = "/run/sealant/control.sock";
 /// Default directory for per-session durable PTY output journals (real disk, not tmpfs, so
 /// scrollback does not compete with RAM).
 const DEFAULT_SESSION_JOURNAL_DIR: &str = "/var/lib/sealantd/session-journals";
+/// Default directory for the durable telemetry spool, beside the session journals.
+const DEFAULT_SPOOL_DIR: &str = "/var/lib/sealantd/spool";
+/// The `SEALANT_SPOOL_DIR` that turns the spool off.
+const SPOOL_OFF: &str = "off";
 /// Default HTTP git/dotfiles username.
 const DEFAULT_HTTP_USERNAME: &str = "x-access-token";
 /// Default dotfiles bootstrap command.
@@ -513,7 +517,8 @@ pub struct ControlConfig {
     pub watch_filesystem: bool,
     /// Whether to route egress through the proxy.
     pub network_proxy: bool,
-    /// Optional durable telemetry spool directory.
+    /// The durable telemetry spool directory: `SEALANT_SPOOL_DIR`, else beside the session
+    /// journals ([`default_spool_dir`]). `None` when `SEALANT_SPOOL_DIR=off`.
     pub spool_dir: Option<PathBuf>,
     /// Directory for per-session durable PTY output journals.
     pub session_journal_dir: PathBuf,
@@ -619,16 +624,42 @@ pub struct BootConfig {
 /// `$XDG_STATE_HOME/sealantd/session-journals`, else `$HOME/.local/state/sealantd/
 /// session-journals`, else the root default (and boot names the directory it could not make).
 fn default_session_journal_dir(env: &dyn EnvSource, root: bool) -> PathBuf {
+    state_dir(env, root, "session-journals", DEFAULT_SESSION_JOURNAL_DIR)
+}
+
+/// Where the spool goes when `SEALANT_SPOOL_DIR` is unset: `/var/lib/sealantd/spool` for root,
+/// else under the daemon's own state directory, as [`default_session_journal_dir`] chooses.
+fn default_spool_dir(env: &dyn EnvSource, root: bool) -> PathBuf {
+    state_dir(env, root, "spool", DEFAULT_SPOOL_DIR)
+}
+
+/// `leaf` under the daemon's state directory: `root_default` for root, else
+/// `$XDG_STATE_HOME/sealantd/<leaf>`, else `$HOME/.local/state/sealantd/<leaf>`, else
+/// `root_default`.
+fn state_dir(env: &dyn EnvSource, root: bool, leaf: &str, root_default: &str) -> PathBuf {
     if !root {
         let set = |key: &str| env.get(key).filter(|v| v.starts_with('/'));
         if let Some(state) = set("XDG_STATE_HOME") {
-            return Path::new(&state).join("sealantd/session-journals");
+            return Path::new(&state).join("sealantd").join(leaf);
         }
         if let Some(home) = set("HOME") {
-            return Path::new(&home).join(".local/state/sealantd/session-journals");
+            return Path::new(&home).join(".local/state/sealantd").join(leaf);
         }
     }
-    PathBuf::from(DEFAULT_SESSION_JOURNAL_DIR)
+    PathBuf::from(root_default)
+}
+
+/// `SEALANT_SPOOL_DIR`: a directory, [`SPOOL_OFF`] for none, or unset (blank) for
+/// [`default_spool_dir`].
+fn spool_dir(env: &dyn EnvSource, root: bool) -> Option<PathBuf> {
+    match env
+        .get("SEALANT_SPOOL_DIR")
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(dir) if dir.trim() == SPOOL_OFF => None,
+        Some(dir) => Some(dir.into()),
+        None => Some(default_spool_dir(env, root)),
+    }
 }
 
 fn is_truthy(value: &str) -> bool {
@@ -774,10 +805,7 @@ impl BootConfig {
             network_proxy: env
                 .get("SEALANT_NETWORK_PROXY")
                 .is_some_and(|v| is_truthy(&v)),
-            spool_dir: env
-                .get("SEALANT_SPOOL_DIR")
-                .filter(|s| !s.is_empty())
-                .map(Into::into),
+            spool_dir: spool_dir(env, nix::unistd::geteuid().is_root()),
             session_journal_dir: env
                 .get("SEALANT_SESSION_JOURNAL_DIR")
                 .filter(|s| !s.is_empty())
@@ -1403,6 +1431,30 @@ mod tests {
 
     /// A daemon that is not root cannot create `/var/lib/sealantd/session-journals`: without
     /// `SEALANT_SESSION_JOURNAL_DIR` it keeps its journals under its own state directory.
+    /// Without `SEALANT_SPOOL_DIR` a boot spools, beside its session journals; `off` spools
+    /// nothing.
+    #[test]
+    fn a_boot_spools_by_default_and_off_turns_it_off() {
+        let env = MapEnv::from_pairs(&[("HOME", "/home/dev")]);
+        assert_eq!(
+            spool_dir(&env, true),
+            Some(PathBuf::from("/var/lib/sealantd/spool"))
+        );
+        assert_eq!(
+            spool_dir(&env, false),
+            Some(PathBuf::from("/home/dev/.local/state/sealantd/spool"))
+        );
+        let env = MapEnv::from_pairs(&[("SEALANT_SPOOL_DIR", "")]);
+        assert_eq!(
+            spool_dir(&env, true),
+            Some(PathBuf::from("/var/lib/sealantd/spool"))
+        );
+        let env = MapEnv::from_pairs(&[("SEALANT_SPOOL_DIR", "/data/spool")]);
+        assert_eq!(spool_dir(&env, true), Some(PathBuf::from("/data/spool")));
+        let env = MapEnv::from_pairs(&[("SEALANT_SPOOL_DIR", "off")]);
+        assert_eq!(spool_dir(&env, true), None);
+    }
+
     #[test]
     fn a_daemon_that_is_not_root_keeps_its_journals_under_its_state_directory() {
         let env = MapEnv::from_pairs(&[("HOME", "/home/dev")]);

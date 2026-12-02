@@ -219,7 +219,7 @@ fn route(command: &Command) -> Route {
     match command {
         Command::OpenForward(_)
         | Command::EventsReplaySpooled
-        | Command::EventsClaimSpooled
+        | Command::EventsClaimSpooled { .. }
         | Command::DotfilesApply(_) => Route::Beside,
         Command::WriteStdin(args) => match (&args.process_id, &args.session_id) {
             (Some(process_id), None) => Route::Lane(LaneKey::Process(process_id.clone())),

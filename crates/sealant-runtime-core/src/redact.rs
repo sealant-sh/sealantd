@@ -382,6 +382,7 @@ impl MaskedChunk {
                 coalesced: false,
                 original_byte_count: Some(self.consumed),
             }),
+            journal_sequence: None,
         })
     }
 }

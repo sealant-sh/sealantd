@@ -310,6 +310,10 @@ pub struct IoChunk {
     /// Transformation metadata, when content was redacted/truncated/coalesced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<TransformMeta>,
+    /// A session's output: the sequence of the session journal record holding these bytes, as
+    /// `readSessionOutput` and an attach's data frames name it. `None` for any other stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_sequence: Option<u64>,
 }
 
 /// Payload for `runtime.stateChanged`.
@@ -678,6 +682,7 @@ mod tests {
                 content: Some(Base64Bytes::new(vec![0u8, 1, 2])),
                 artifact: None,
                 transform: None,
+                journal_sequence: None,
             }),
         }
     }

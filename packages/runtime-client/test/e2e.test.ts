@@ -17,6 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { toJson } from "@bufbuild/protobuf";
 
 import {
+  LIVE_ACK_CAPABILITY,
   SPOOL_ACK_CAPABILITY,
   SealantClient,
   SealantError,
@@ -26,7 +27,9 @@ import {
   ControlErrorCode,
   EventEnvelopeSchema,
   RuntimeState,
+  SessionMode,
   StreamKind,
+  type EventEnvelope,
   type ProcessStarted,
 } from "@sealant/runtime-protocol";
 
@@ -390,6 +393,106 @@ test("an exit while no client is connected reaches the next client that claims i
     first.close();
     await waitExit(child);
     rmSync(spoolDir, { recursive: true, force: true });
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("a live event the ingester never acknowledged goes to the next claim; one it acknowledged does not", async () => {
+  const spoolDir = mkdtempSync(join(tmpdir(), "sealantd-e2e-live-"));
+  const socketPath = uniqueSocket();
+  const { client: first, child } = await SealantClient.spawn({
+    binPath,
+    socketPath,
+    workspace: tmpdir(),
+    spoolDir,
+  });
+  /** Claim as a live sink on a fresh connection, reading its events from before the claim. */
+  const claim = async () => {
+    const client = await SealantClient.connect(socketPath);
+    const seen: EventEnvelope[] = [];
+    const reading = (async () => {
+      for await (const event of client.events()) seen.push(event);
+    })();
+    const sent = await client.claimSpooledEvents({ liveAck: true });
+    await client.ackSpooledEvents();
+    void reading;
+    return { client, seen, sent };
+  };
+  /** Run a process and wait for its exit on `seen`. */
+  const exitOf = async (client: SealantClient, seen: EventEnvelope[]) => {
+    const { processId } = await client.exec({ executable: "/bin/sh", args: ["-c", "true"] });
+    for (;;) {
+      const exit = seen.find(
+        (e) => e.payload.case === "processExited" && e.processId === processId,
+      );
+      if (exit) return exit;
+      await delay(10);
+    }
+  };
+  try {
+    assert.ok((await first.getCapabilities()).supports.includes(LIVE_ACK_CAPABILITY));
+    first.close();
+
+    // The ingester is sent an exit and goes away (a deploy) before it stored it.
+    const ingester = await claim();
+    const unstored = await exitOf(ingester.client, ingester.seen);
+    ingester.client.close();
+    await delay(100);
+
+    const next = await claim();
+    assert.ok(
+      next.seen.some((e) => e.eventId === unstored.eventId),
+      "the exit it never acknowledged is sent again",
+    );
+    // Stored this time: the ack lets it go, and the next one stored too.
+    const stored = await exitOf(next.client, next.seen);
+    await next.client.ackLiveEvents(stored.sequence);
+    next.client.close();
+    await delay(100);
+
+    const after = await claim();
+    assert.equal(after.sent, 0, "acknowledged, nothing is sent again");
+    await after.client.shutdown(1000);
+    after.client.close();
+  } finally {
+    first.close();
+    await waitExit(child);
+    rmSync(spoolDir, { recursive: true, force: true });
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("a session's recorded output names the journal record its bytes are in", async () => {
+  const socketPath = uniqueSocket();
+  const { client, child } = await SealantClient.spawn({ binPath, socketPath, workspace: tmpdir() });
+  try {
+    const events = client.events();
+    const session = await client.openSession({
+      shell: "/bin/sh",
+      args: ["-c", "printf one; sleep 0.2; printf two"],
+      cols: 0,
+      rows: 0,
+      mode: SessionMode.PIPE,
+    });
+    const recorded: Array<[bigint | undefined, string]> = [];
+    for await (const event of events) {
+      if (event.processId !== session.processId) continue;
+      if (event.payload.case === "ioChunk" && event.payload.value.stream === StreamKind.STDOUT) {
+        const chunk = event.payload.value;
+        recorded.push([chunk.journalSequence, Buffer.from(chunk.content ?? []).toString()]);
+      }
+      if (event.payload.case === "processExited") break;
+    }
+    const journal = await client.readSessionOutput(session.sessionId, 0);
+    assert.deepEqual(
+      recorded,
+      journal.chunks.map((c) => [c.sequence, Buffer.from(c.data).toString()]),
+    );
+    assert.equal(recorded.map(([, text]) => text).join(""), "onetwo");
+    await client.shutdown(200);
+  } finally {
+    client.close();
+    await waitExit(child);
     rmSync(socketPath, { force: true });
   }
 });

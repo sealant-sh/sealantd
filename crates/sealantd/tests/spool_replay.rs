@@ -157,12 +157,12 @@ fn crashed_spool() -> (tempfile::TempDir, Vec<EventEnvelope>) {
     (spool_dir, earlier)
 }
 
-fn started(spool_dir: &std::path::Path) -> Arc<Runtime> {
+async fn started(spool_dir: &std::path::Path) -> Arc<Runtime> {
     let mut config = RuntimeConfig::new(new_runtime_id());
     config.workspace_root = std::env::temp_dir();
     config.spool_dir = Some(spool_dir.into());
     let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(1000)));
-    runtime.start_telemetry();
+    runtime.start_telemetry().await;
     runtime.mark_healthy();
     runtime
 }
@@ -172,16 +172,21 @@ fn started(spool_dir: &std::path::Path) -> Arc<Runtime> {
 #[tokio::test]
 async fn claimed_events_stay_spooled_until_the_client_acknowledges_them() {
     let (spool_dir, earlier) = crashed_spool();
-    let runtime = started(spool_dir.path());
+    let runtime = started(spool_dir.path()).await;
 
     let mut dropped = connect(&runtime).await;
-    let (sent, _) = ask_until_sent(&mut dropped, Command::EventsClaimSpooled).await;
+    let (sent, _) = ask_until_sent(
+        &mut dropped,
+        Command::EventsClaimSpooled { live_ack: false },
+    )
+    .await;
     assert_eq!(sent, earlier);
     drop(dropped);
 
     // The dropped connection's closer hands them back as it is torn down.
     let mut next = connect(&runtime).await;
-    let (sent, _) = ask_until_sent(&mut next, Command::EventsClaimSpooled).await;
+    let (sent, _) =
+        ask_until_sent(&mut next, Command::EventsClaimSpooled { live_ack: false }).await;
     assert_eq!(
         sent, earlier,
         "the unacknowledged events are sent again, whole"
@@ -194,7 +199,12 @@ async fn claimed_events_stay_spooled_until_the_client_acknowledges_them() {
     ack(&mut next, "r_ack").await;
     drop(next);
     let mut last = connect(&runtime).await;
-    let (sent, events) = ask(&mut last, "r_after", Command::EventsClaimSpooled).await;
+    let (sent, events) = ask(
+        &mut last,
+        "r_after",
+        Command::EventsClaimSpooled { live_ack: false },
+    )
+    .await;
     assert_eq!((sent.len(), events), (0, 0), "acknowledged once, sent once");
 }
 
@@ -223,25 +233,15 @@ async fn a_restarted_daemon_sends_its_spooled_events_once_to_the_client_that_ask
     config.workspace_root = std::env::temp_dir();
     config.spool_dir = Some(spool_dir.path().into());
     let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(1000)));
-    runtime.start_telemetry();
+    runtime.start_telemetry().await;
     runtime.mark_healthy();
 
     // The first client to connect only waits for its own process, and never asks: the backlog is
     // not pushed at it.
     let mut bystander = connect(&runtime).await;
     let mut asker = connect(&runtime).await;
-    // The backlog is read once the delivery task starts; ask until it has.
-    let (sent, events) = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (sent, events) = replay(&mut asker, "r_replay").await;
-            if events > 0 {
-                return (sent, events);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the backlog is sent");
+    // The backlog was read before the start returned: the first ask, right after boot, gets it.
+    let (sent, events) = replay(&mut asker, "r_replay").await;
     // This run's boot events, spooled before any client connected, come after them.
     assert!(events > 3, "{events}");
     assert_eq!(
@@ -253,4 +253,163 @@ async fn a_restarted_daemon_sends_its_spooled_events_once_to_the_client_that_ask
     assert_eq!((again.len(), events), (0, 0), "the backlog is sent once");
     let (other, events) = replay(&mut bystander, "r_other").await;
     assert_eq!((other.len(), events), (0, 0));
+}
+
+/// Read `client` until this run's next `runtime.stateChanged` event arrives.
+async fn next_state_change(client: &mut DuplexStream, runtime_id: &RuntimeId) -> EventEnvelope {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let body = read_frame(client, MAX).await.expect("read").expect("frame");
+            if let ServerMessage::Event(env) =
+                sealant_protocol::decode_server(&body).expect("decode")
+                && &env.runtime_id == runtime_id
+                && matches!(env.payload, EventPayload::RuntimeStateChanged(_))
+            {
+                return env;
+            }
+        }
+    })
+    .await
+    .expect("the event arrives")
+}
+
+/// Send `command` and wait for it to be accepted.
+async fn accepted(client: &mut DuplexStream, id: &str, command: Command) {
+    let request = ControlRequest::new(RequestId::new(id), command);
+    let body = sealant_protocol::encode_client(&ClientMessage::Request(request));
+    write_frame(client, &body, MAX).await.expect("write");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let body = read_frame(client, MAX).await.expect("read").expect("frame");
+            if let ServerMessage::Response(response) =
+                sealant_protocol::decode_server(&body).expect("decode")
+                && response.request_id == RequestId::new(id)
+            {
+                assert!(
+                    matches!(response.outcome, ResponseOutcome::Ok { .. }),
+                    "{response:?}"
+                );
+                return;
+            }
+        }
+    })
+    .await
+    .expect("answered");
+}
+
+/// Claim as a live sink, then take what the claim held off the spool.
+async fn claim_live(client: &mut DuplexStream, id: &str) {
+    ask(client, id, Command::EventsClaimSpooled { live_ack: true }).await;
+    ack(client, &format!("{id}_ack")).await;
+}
+
+/// Ask with `command` until this run's events come back, and return them.
+async fn this_runs(
+    client: &mut DuplexStream,
+    runtime_id: &RuntimeId,
+    command: Command,
+) -> Vec<EventEnvelope> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let request =
+                ControlRequest::new(RequestId::new(format!("c_{attempt}")), command.clone());
+            let body = sealant_protocol::encode_client(&ClientMessage::Request(request));
+            write_frame(client, &body, MAX).await.expect("write");
+            let mut sent = Vec::new();
+            loop {
+                let body = read_frame(client, MAX).await.expect("read").expect("frame");
+                match sealant_protocol::decode_server(&body).expect("decode") {
+                    ServerMessage::Event(env) if &env.runtime_id == runtime_id => sent.push(env),
+                    ServerMessage::Response(_) => break,
+                    _ => {}
+                }
+            }
+            if !sent.is_empty() {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the events are sent")
+}
+
+/// A live sink, sealant's ingester, is sent an event and goes away (a sealant deploy) before it
+/// stored it: the event stays spooled and the next claim sends it. Once a live sink acks an
+/// event, no claim sends it again.
+#[tokio::test]
+async fn a_live_event_the_ingester_never_acked_goes_to_the_next_claim() {
+    let spool_dir = tempfile::tempdir().expect("tmp");
+    let mut config = RuntimeConfig::new(new_runtime_id());
+    config.workspace_root = std::env::temp_dir();
+    config.spool_dir = Some(spool_dir.path().into());
+    // Not marked healthy: no event is published before the ingester connects.
+    let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(1000)));
+    runtime.start_telemetry().await;
+    let runtime_id = runtime.capabilities().runtime_id;
+    assert!(
+        runtime
+            .capabilities()
+            .supports
+            .iter()
+            .any(|name| name == "events.live-ack.v1")
+    );
+
+    let mut ingester = connect(&runtime).await;
+    claim_live(&mut ingester, "l_claim").await;
+    runtime.mark_healthy();
+    let unstored = next_state_change(&mut ingester, &runtime_id).await;
+    drop(ingester);
+
+    let mut next = connect(&runtime).await;
+    let sent = this_runs(
+        &mut next,
+        &runtime_id,
+        Command::EventsClaimSpooled { live_ack: true },
+    )
+    .await;
+    assert_eq!(
+        sent.iter().map(|e| &e.event_id).collect::<Vec<_>>(),
+        vec![&unstored.event_id],
+        "exactly the event it never acked"
+    );
+    ack(&mut next, "n_ack").await;
+
+    runtime.mark_healthy();
+    let stored = next_state_change(&mut next, &runtime_id).await;
+    accepted(
+        &mut next,
+        "n_live",
+        Command::EventsAckLive {
+            through_sequence: stored.sequence,
+            lost: false,
+        },
+    )
+    .await;
+    drop(next);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut last = connect(&runtime).await;
+    let (_, events) = ask(
+        &mut last,
+        "z",
+        Command::EventsClaimSpooled { live_ack: true },
+    )
+    .await;
+    assert_eq!(events, 0, "an acked event is not sent again");
+}
+
+/// A daemon without a spool claims no spool capabilities.
+#[tokio::test]
+async fn a_daemon_that_spools_nothing_does_not_say_it_can_replay() {
+    let mut config = RuntimeConfig::new(new_runtime_id());
+    config.workspace_root = std::env::temp_dir();
+    let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(1000)));
+    runtime.start_telemetry().await;
+    let supports = runtime.capabilities().supports;
+    for name in sealantd::runtime::SPOOL_SUPPORTS {
+        assert!(!supports.iter().any(|s| s == name), "{name} reported");
+    }
+    assert!(supports.iter().any(|s| s == "events.lagged.v1"));
 }

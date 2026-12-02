@@ -59,6 +59,13 @@ pub(crate) const EVENT_QUEUE_BOUND: usize = 1 << 20;
 /// it later, after a short-lived exec has already ended.
 type Stamp = (Option<ExecutionId>, Confidence);
 
+/// Publish a `file.changed`, and take it into the worker's view of the tree, so a rescan after
+/// an overflow reports only what no event published ([`rescan`]).
+fn publish_change(ctx: &WatchContext, state: &mut WorkerState, stamp: &Stamp, c: FileChange) {
+    state.record(&c);
+    publish(ctx, stamp, EventPayload::FileChange(c));
+}
+
 fn publish(ctx: &WatchContext, stamp: &Stamp, payload: EventPayload) {
     let (execution, confidence) = stamp.clone();
     ctx.bus.publish(
@@ -98,11 +105,37 @@ fn change(
     }
 }
 
-/// Per-watcher worker state: the live snapshot (for overflow reconciliation) and the set of
-/// directories with a registered watch.
+/// Per-watcher worker state: the tree as the events published so far describe it (for overflow
+/// reconciliation) and the set of directories with a registered watch.
 struct WorkerState {
     current: Snapshot,
     watched: HashSet<PathBuf>,
+}
+
+impl WorkerState {
+    /// Take a published change into `current`. Without this a rescan diffs against the tree as
+    /// it was at the last snapshot, and reports every change published since again, under
+    /// whichever execution runs at the rescan.
+    fn record(&mut self, c: &FileChange) {
+        if let Some(from) = &c.rename_from {
+            self.forget(from);
+        }
+        match (&c.kind, &c.entry) {
+            (FileChangeKind::Deleted, _) | (_, None) => self.forget(&c.path),
+            (_, Some(entry)) => {
+                self.current.entries.insert(c.path.clone(), entry.clone());
+            }
+        }
+    }
+
+    /// Drop `path`, and everything under it if it was a directory.
+    fn forget(&mut self, path: &str) {
+        self.current.entries.remove(path);
+        let below = format!("{path}/");
+        self.current
+            .entries
+            .retain(|other, _| !other.starts_with(&below));
+    }
 }
 
 /// Walk `dir`, returning every directory that `prune` does not cut (including `dir` itself).
@@ -231,14 +264,15 @@ fn adopt_new_dir(
         if is_in_ignored(&rel, &ctx.snapshot_config) {
             continue;
         }
-        publish(
+        publish_change(
             ctx,
+            state,
             stamp,
-            EventPayload::FileChange(change(
+            change(
                 FileChangeKind::Added,
                 rel,
                 entry_for(&ctx.root, path, max_hash),
-            )),
+            ),
         );
     }
 }
@@ -297,16 +331,17 @@ fn handle_event(
         )
     {
         if !is_in_ignored(&to, &ctx.snapshot_config) {
-            publish(
+            publish_change(
                 ctx,
+                state,
                 stamp,
-                EventPayload::FileChange(FileChange {
+                FileChange {
                     kind: FileChangeKind::Renamed,
                     path: to,
                     rename_from: Some(from),
                     entry: entry_for(&ctx.root, &event.paths[1], max_hash),
                     certain: true,
-                }),
+                },
             );
             // A directory renamed into the tree needs watches just like a created one.
             if event.paths[1].is_dir() {
@@ -349,7 +384,7 @@ fn handle_event(
             _ => None, // Access, Other, Any
         };
         if let Some(c) = mapped {
-            publish(ctx, stamp, EventPayload::FileChange(c));
+            publish_change(ctx, state, stamp, c);
         }
         match &event.kind {
             // New directory: register watches beneath it (the kernel removes watches for
@@ -508,6 +543,83 @@ mod tests {
                     if c.kind == FileChangeKind::Added && c.path.as_str() == "lost.txt"
             )),
             "{seen:?}"
+        );
+    }
+
+    /// Execution A edits a file and its event is published under A; A ends and B starts; then
+    /// events are dropped and the worker rescans. The rescan reports only what no event
+    /// published (a file B wrote whose event was lost), never A's edit again under B.
+    #[test]
+    fn a_rescan_does_not_publish_a_change_an_event_already_published() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().to_path_buf();
+        std::fs::write(root.join("gone.txt"), b"old").expect("write");
+        let rt = new_runtime_id();
+        let bus = Arc::new(EventBus::new(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            64,
+        ));
+        let mut events = bus.subscribe();
+        let snapshot_config = SnapshotConfig::default();
+        let baseline = snapshot(&root, &snapshot_config);
+        let executions = crate::ActiveExecutions::new(None);
+        let ctx = WatchContext {
+            root: root.clone(),
+            snapshot_config,
+            bus,
+            execution: executions.clone(),
+        };
+        let (a, b) = (ExecutionId::new("run-a"), ExecutionId::new("run-b"));
+
+        executions.start(a.clone());
+        let stamp_a = executions.attribution();
+        std::fs::write(root.join("edited.txt"), b"by a").expect("write");
+        std::fs::remove_file(root.join("gone.txt")).expect("remove");
+        let (tx, rx) = lossy_channel(2, "test");
+        tx.offer((
+            notify::Event::new(EventKind::Create(CreateKind::File))
+                .add_path(root.join("edited.txt")),
+            stamp_a.clone(),
+        ));
+        tx.offer((
+            notify::Event::new(EventKind::Remove(notify::event::RemoveKind::File))
+                .add_path(root.join("gone.txt")),
+            stamp_a,
+        ));
+        executions.stop(&a);
+        executions.start(b.clone());
+        // B writes a file whose event the full queue drops.
+        std::fs::write(root.join("lost.txt"), b"by b").expect("write");
+        tx.offer((
+            notify::Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("lost.txt")),
+            executions.attribution(),
+        ));
+        drop(tx);
+        let mut state = WorkerState {
+            current: baseline,
+            watched: HashSet::new(),
+        };
+        run_worker(&ctx, &Mutex::new(None), &mut state, &rx);
+
+        let mut changes = Vec::new();
+        while let Ok(env) = events.try_recv() {
+            if let EventPayload::FileChange(c) = env.payload {
+                changes.push((c.path, c.kind, env.execution_id));
+            }
+        }
+        assert_eq!(
+            changes,
+            vec![
+                (
+                    "edited.txt".to_owned(),
+                    FileChangeKind::Added,
+                    Some(a.clone())
+                ),
+                ("gone.txt".to_owned(), FileChangeKind::Deleted, Some(a)),
+                ("lost.txt".to_owned(), FileChangeKind::Added, Some(b)),
+            ]
         );
     }
 

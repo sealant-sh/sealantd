@@ -92,6 +92,10 @@ fn a_failing_setup_step_is_captured_and_final_flushed() {
             "SEALANT_SESSION_JOURNAL_DIR",
             &base.join("journals").display().to_string(),
         ),
+        (
+            "SEALANT_SPOOL_DIR",
+            &base.join("spool").display().to_string(),
+        ),
         ("SEALANT_OS_FAMILY", "fedora"),
         ("SEALANT_SHUTDOWN_GRACE_MS", "2000"),
         ("SEALANT_HARNESS_LAUNCH_COMMAND", "exit 0"),

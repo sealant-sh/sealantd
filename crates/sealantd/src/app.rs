@@ -386,7 +386,7 @@ async fn serve(cli: ServeArgs, wss: Option<WssConfig>, runtime: Arc<Runtime>) ->
     // Reap descendants that reparent to us as subreaper / PID 1 (no-op off Linux).
     sealant_process::platform::spawn_orphan_reaper();
     // Start durable telemetry delivery: replay the spool, then deliver live events.
-    runtime.start_telemetry();
+    runtime.start_telemetry().await;
     // Begin filesystem observation if enabled (no-op otherwise).
     runtime.start_filesystem();
     // Start network observation if requested (injects proxy routing into the child env).

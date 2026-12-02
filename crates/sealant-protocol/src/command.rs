@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::bytes::Base64Bytes;
 use crate::event::{Feature, ProcessState, RuntimeState};
-use crate::ids::{ChannelId, ExecutionId, ProcessId, RuntimeId, SessionId, WallClockMicros};
+use crate::ids::{
+    ChannelId, ExecutionId, ProcessId, RuntimeId, Sequence, SessionId, WallClockMicros,
+};
 
 /// A POSIX signal that may be delivered to a managed process group.
 ///
@@ -670,11 +672,33 @@ pub enum Command {
     /// gets them, until this connection sends [`Command::EventsAckSpooled`]. A connection that
     /// closes first hands them back whole, for the next ask.
     #[serde(rename = "events.claimSpooled")]
-    EventsClaimSpooled,
+    EventsClaimSpooled {
+        /// Make the connection a live sink (`events.live-ack.v1`): a live event it is sent
+        /// counts as delivered only once it says it stored it ([`Command::EventsAckLive`]).
+        #[serde(
+            default,
+            rename = "liveAck",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        live_ack: bool,
+    },
     /// The events this connection's [`Command::EventsClaimSpooled`] sent are stored, so the
     /// daemon may delete them. Accepted, and a no-op, when the connection holds none.
     #[serde(rename = "events.ackSpooled")]
     EventsAckSpooled,
+    /// This connection, a live sink, stored every live event it was sent through
+    /// `through_sequence`. With `lost`, it also lost some it was sent since its last ack: the
+    /// daemon keeps every event since then for the next claim. A no-op on a connection that is
+    /// not a live sink.
+    #[serde(rename = "events.ackLive")]
+    EventsAckLive {
+        /// The highest sequence of this run stored.
+        #[serde(rename = "throughSequence")]
+        through_sequence: Sequence,
+        /// Whether the connection lost events since its last ack.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lost: bool,
+    },
 }
 
 /// What a `capture.flush` waits for.
@@ -746,8 +770,9 @@ impl Command {
             Self::DotfilesApply(_) => "dotfiles.apply",
             Self::RuntimeSyncClock { .. } => "runtime.syncClock",
             Self::EventsReplaySpooled => "events.replaySpooled",
-            Self::EventsClaimSpooled => "events.claimSpooled",
+            Self::EventsClaimSpooled { .. } => "events.claimSpooled",
             Self::EventsAckSpooled => "events.ackSpooled",
+            Self::EventsAckLive { .. } => "events.ackLive",
         }
     }
 
@@ -856,6 +881,11 @@ pub const METHODS: &[Method] = &[
         "events.ackSpooled",
         "events_ack_spooled",
         "acknowledge spooled events",
+    ),
+    method(
+        "events.ackLive",
+        "events_ack_live",
+        "acknowledge live events",
     ),
 ];
 

@@ -125,6 +125,14 @@ impl RuntimeStatus {
         }
     }
 
+    /// Remove one degradation reason, if recorded.
+    pub fn remove_degradation(&self, reason: &str) {
+        self.degradation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| r != reason);
+    }
+
     /// Clear all degradation reasons.
     pub fn clear_degradation(&self) {
         self.degradation

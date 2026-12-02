@@ -496,6 +496,7 @@ impl From<IoChunk> for wire::IoChunk {
             content: c.content.map(Base64Bytes::into_inner),
             artifact: c.artifact.map(Into::into),
             transform: c.transform.map(Into::into),
+            journal_sequence: c.journal_sequence,
         }
     }
 }
@@ -510,6 +511,7 @@ impl TryFrom<wire::IoChunk> for IoChunk {
             content: c.content.map(Base64Bytes::new),
             artifact: c.artifact.map(Into::into),
             transform: c.transform.map(Into::into),
+            journal_sequence: c.journal_sequence,
         })
     }
 }
@@ -1097,8 +1099,17 @@ impl From<Command> for wire::command::Command {
                 W::RuntimeSyncClock(wire::SyncClockArgs { unix_epoch_ns })
             }
             Command::EventsReplaySpooled => W::EventsReplaySpooled(wire::Empty {}),
-            Command::EventsClaimSpooled => W::EventsClaimSpooled(wire::Empty {}),
+            Command::EventsClaimSpooled { live_ack } => {
+                W::EventsClaimSpooled(wire::ClaimSpooledArgs { live_ack })
+            }
             Command::EventsAckSpooled => W::EventsAckSpooled(wire::Empty {}),
+            Command::EventsAckLive {
+                through_sequence,
+                lost,
+            } => W::EventsAckLive(wire::AckLiveArgs {
+                through_sequence: through_sequence.get(),
+                lost,
+            }),
             Command::AttachSession(a) => W::AttachSession(a.into()),
             Command::DetachSession { channel_id } => W::DetachSession(wire::DetachSessionArgs {
                 channel_id: channel_id.into_inner(),
@@ -1206,8 +1217,14 @@ impl TryFrom<wire::command::Command> for Command {
                 unix_epoch_ns: a.unix_epoch_ns,
             },
             W::EventsReplaySpooled(_) => Command::EventsReplaySpooled,
-            W::EventsClaimSpooled(_) => Command::EventsClaimSpooled,
+            W::EventsClaimSpooled(a) => Command::EventsClaimSpooled {
+                live_ack: a.live_ack,
+            },
             W::EventsAckSpooled(_) => Command::EventsAckSpooled,
+            W::EventsAckLive(a) => Command::EventsAckLive {
+                through_sequence: Sequence(a.through_sequence),
+                lost: a.lost,
+            },
             W::AttachSession(a) => Command::AttachSession(a.try_into()?),
             W::DetachSession(a) => Command::DetachSession {
                 channel_id: ChannelId::new(a.channel_id),
@@ -2284,6 +2301,7 @@ mod tests {
                 content: Some(Base64Bytes::new(vec![0u8, 0xff, b'a', 0, 0xfe])),
                 artifact: None,
                 transform: None,
+                journal_sequence: Some(9),
             }),
         };
         let msg = ServerMessage::Event(env);
@@ -2342,8 +2360,17 @@ mod tests {
         }
         for command in [
             Command::EventsReplaySpooled,
-            Command::EventsClaimSpooled,
+            Command::EventsClaimSpooled { live_ack: false },
+            Command::EventsClaimSpooled { live_ack: true },
             Command::EventsAckSpooled,
+            Command::EventsAckLive {
+                through_sequence: Sequence(41),
+                lost: false,
+            },
+            Command::EventsAckLive {
+                through_sequence: Sequence(0),
+                lost: true,
+            },
         ] {
             let request =
                 ClientMessage::Request(ControlRequest::new(RequestId::new("req_replay"), command));

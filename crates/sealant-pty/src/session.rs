@@ -2839,6 +2839,7 @@ mod tests {
 
     /// A secret the leader writes in two parts reaches neither the journal nor the telemetry.
     /// The leader writes the second part only once the first was captured, so the split is real.
+    /// Each output event names the journal record its bytes are in.
     #[tokio::test]
     async fn a_secret_split_across_reads_never_reaches_the_journal() {
         let rt = masking_runtime();
@@ -2859,6 +2860,12 @@ mod tests {
         assert_eq!(recorded(&chunks), "pw=***REDACTED*** end");
         let offsets: Vec<u64> = chunks.iter().map(|c| c.stream_offset.get()).collect();
         assert_eq!(offsets, [0, 3]);
+        let named: Vec<Option<u64>> = chunks.iter().map(|c| c.journal_sequence).collect();
+        assert_eq!(
+            named,
+            [Some(0), Some(1)],
+            "each event names the journal record that holds its bytes"
+        );
         let journal = rt
             .read_output(&opened.session_id, 0, None)
             .expect("read journal");

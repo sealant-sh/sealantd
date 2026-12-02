@@ -54,43 +54,46 @@ impl StreamRecorder {
 
     /// Record the next raw bytes of the stream.
     pub fn read(&mut self, raw: &[u8]) {
-        let _ = self.read_journaled(raw, |_| ());
+        let _ = self.read_journaled(raw, |_| None);
     }
 
     /// End the stream, or cut it, recording what the masker still holds. Call before the stream's
     /// terminal event; bytes read after it start a new masking state at the same offset.
     pub fn end(&mut self, reason: FinishReason) {
-        let _ = self.end_journaled(reason, |_| ());
+        let _ = self.end_journaled(reason, |_| None);
     }
 
     /// [`StreamRecorder::read`] for a journaled stream: `journal` gets the masked chunk before
-    /// its event is published, so a reader the event wakes finds the bytes journaled.
-    pub fn read_journaled<T>(
+    /// its event is published, so a reader the event wakes finds the bytes journaled. The
+    /// sequence of the record it wrote, if it wrote one, goes on the event
+    /// ([`sealant_protocol::IoChunk::journal_sequence`]).
+    pub fn read_journaled(
         &mut self,
         raw: &[u8],
-        journal: impl FnOnce(&MaskedChunk) -> T,
-    ) -> (MaskedChunk, T) {
+        journal: impl FnOnce(&MaskedChunk) -> Option<u64>,
+    ) -> (MaskedChunk, Option<u64>) {
         let chunk = self.masker.push(raw);
         let journaled = journal(&chunk);
-        self.publish(&chunk);
+        self.publish(&chunk, journaled);
         (chunk, journaled)
     }
 
     /// [`StreamRecorder::end`] for a journaled stream.
-    pub fn end_journaled<T>(
+    pub fn end_journaled(
         &mut self,
         reason: FinishReason,
-        journal: impl FnOnce(&MaskedChunk) -> T,
-    ) -> (MaskedChunk, T) {
+        journal: impl FnOnce(&MaskedChunk) -> Option<u64>,
+    ) -> (MaskedChunk, Option<u64>) {
         let chunk = self.masker.finish(reason);
         let journaled = journal(&chunk);
-        self.publish(&chunk);
+        self.publish(&chunk, journaled);
         (chunk, journaled)
     }
 
-    fn publish(&mut self, chunk: &MaskedChunk) {
+    fn publish(&mut self, chunk: &MaskedChunk, journal_sequence: Option<u64>) {
         self.status.add_redacted(chunk.redactions());
-        if let Some(io) = chunk.io_chunk(self.stream, self.offset) {
+        if let Some(mut io) = chunk.io_chunk(self.stream, self.offset) {
+            io.journal_sequence = journal_sequence;
             self.bus.publish_recorded(
                 &self.correlation,
                 self.method,
@@ -157,14 +160,22 @@ mod tests {
         );
     }
 
-    /// A journal sees each chunk before its event is published.
+    /// A journal sees each chunk before its event is published, and the event names the record
+    /// it wrote; a stream with no journal names none.
     #[test]
-    fn the_journal_sees_a_chunk_before_its_event() {
+    fn the_journal_sees_a_chunk_before_its_event_and_the_event_names_its_record() {
         let (mut recorder, mut rx) = recorder(&[]);
-        let (_, published_first) = recorder.read_journaled(b"hello", |_| rx.try_recv().is_ok());
+        let mut published_first = true;
+        let _ = recorder.read_journaled(b"hello", |_| {
+            published_first = rx.try_recv().is_ok();
+            Some(17)
+        });
         assert!(!published_first, "no event before the journal");
         let chunk = io_chunk(&mut rx).expect("then the event");
         assert_eq!(chunk.content.expect("content").as_slice(), b"hello");
+        assert_eq!(chunk.journal_sequence, Some(17));
+        recorder.read(b"plain");
+        assert_eq!(io_chunk(&mut rx).expect("event").journal_sequence, None);
     }
 
     /// Offsets count raw bytes: a held part publishes nothing, and the chunk that decides it

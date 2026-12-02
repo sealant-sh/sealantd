@@ -80,6 +80,7 @@ fn booted_posture(owner_map: Option<&str>) -> (String, String) {
         .env("SEALANT_WORKING_DIRECTORY", base.join("ws/repo"))
         .env("SEALANT_CONTROL_SOCKET", base.join("run/control.sock"))
         .env("SEALANT_SESSION_JOURNAL_DIR", base.join("journals"))
+        .env("SEALANT_SPOOL_DIR", base.join("spool"))
         .env("SEALANT_OS_FAMILY", "ubuntu")
         .env("SEALANT_HARNESS_LAUNCH_COMMAND", "true")
         .stdout(Stdio::null())

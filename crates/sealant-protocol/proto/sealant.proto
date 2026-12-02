@@ -221,6 +221,10 @@ message IoChunk {
   optional bytes content = 4;
   optional ArtifactRef artifact = 5;
   optional TransformMeta transform = 6;
+  // A session's output: the sequence of the session journal record that holds these bytes, the
+  // one `readSessionOutput` and an attach's data frames name them by. Unset for any other stream,
+  // and from a daemon before it was added.
+  optional uint64 journal_sequence = 7;
 }
 
 message RuntimeStateChanged {
@@ -525,11 +529,14 @@ message Command {
     Empty events_replay_spooled = 35;
     // `events.claimSpooled`: as `events.replaySpooled`, but sealantd keeps the events spooled
     // until this connection sends `events.ackSpooled`; a connection that closes first hands them
-    // back for the next ask (`events.spool-ack.v1`).
-    Empty events_claim_spooled = 36;
+    // back for the next ask (`events.spool-ack.v1`). Was `Empty`; the wire form is the same.
+    ClaimSpooledArgs events_claim_spooled = 36;
     // `events.ackSpooled`: the events this connection's `events.claimSpooled` sent are stored, so
     // sealantd may delete them. Accepted, and a no-op, when the connection holds none.
     Empty events_ack_spooled = 37;
+    // `events.ackLive`: this connection, a live sink (`ClaimSpooledArgs.live_ack`), stored the
+    // live events it was sent through a sequence (`events.live-ack.v1`).
+    AckLiveArgs events_ack_live = 38;
   }
 }
 
@@ -606,6 +613,25 @@ message DotfilesApplied {
 }
 // `runtime.syncClock`: step guest CLOCK_REALTIME to host UTC when drift exceeds 500 ms
 // (used after host sleep/wake under Apple Virtualization.framework where NTP is blocked).
+// `events.claimSpooled`'s options.
+message ClaimSpooledArgs {
+  // Make this connection a live sink (`events.live-ack.v1`): the live events sealantd sends it
+  // stay spooled until it acknowledges storing them with `events.ackLive`, and go to the next
+  // claim if it closes first. Without it, an event counts as delivered once it is sent. A daemon
+  // without the capability ignores it.
+  bool live_ack = 1;
+}
+
+// `events.ackLive`: the live events this connection was sent are stored through
+// `through_sequence` (this run's sequences; a replayed event from an earlier run is acknowledged
+// with `events.ackSpooled`). With `lost`, the connection also lost some it was sent since its last
+// ack (it was told it fell behind): sealantd keeps every event since then for the next claim.
+// Accepted, and a no-op, on a connection that is not a live sink.
+message AckLiveArgs {
+  uint64 through_sequence = 1;
+  bool lost = 2;
+}
+
 message SyncClockArgs {
   uint64 unix_epoch_ns = 1;
 }
