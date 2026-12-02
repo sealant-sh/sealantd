@@ -94,9 +94,11 @@ plus a durable delivery mode in `sealant-telemetry`. 75 tests on linux/amd64.
   events broadcast while a connection that asks for the spool was open; **events no such client
   took (an earlier run's, or this run's while none was connected) stay spooled until a client replays them with
   `events.replaySpooled`**, or claims them with `events.claimSpooled` and acknowledges them with
-  `events.ackSpooled`. Priority backpressure: low/normal dropped with `telemetry.dropped` accounting,
+  `events.ackSpooled`. A live sink (`events.claimSpooled` with `liveAck`, `events.live-ack.v1`)
+  holds every live event it was sent until it acks storing it (`events.ackLive`). Priority backpressure: low/normal dropped with `telemetry.dropped` accounting,
   **critical delivered inline (never silently lost)**. Single-point sequencing retained.
-- **Wiring**: `--spool-dir` enables durability; `health`/`getRuntimeMetrics` report dropped /
+- **Wiring**: `--spool-dir` enables durability (`sealantd boot` spools by default, under
+  `/var/lib/sealantd/spool`; `SEALANT_SPOOL_DIR=off` turns it off); `health`/`getRuntimeMetrics` report dropped /
   queueDepth / spoolBytes. Smoke-verified end-to-end (spool segment written, events stream).
 
 Exit gate (plan §22 Phase 4): slow sinks don't grow memory (bounded queue + drop-by-priority) ✅;

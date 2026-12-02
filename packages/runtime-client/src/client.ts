@@ -296,6 +296,23 @@ export const SECRET_ENV_CAPABILITY = "process.secret-env.v1";
 /** The capability a daemon names when it takes `events.claimSpooled` and `events.ackSpooled`. */
 export const SPOOL_ACK_CAPABILITY = "events.spool-ack.v1";
 
+/**
+ * The capability a daemon names when {@link SealantClient.claimSpooledEvents} takes `liveAck` and
+ * it takes {@link SealantClient.ackLiveEvents}. Named only while it spools events.
+ */
+export const LIVE_ACK_CAPABILITY = "events.live-ack.v1";
+
+/** Options for {@link SealantClient.claimSpooledEvents}. */
+export interface ClaimSpooledOptions extends RequestOptions {
+  /**
+   * Make this connection a live sink: a live event sealantd sends it stays spooled until
+   * {@link SealantClient.ackLiveEvents} says it is stored, and goes to the next claim if the
+   * connection closes first. Needs a daemon whose capabilities name {@link LIVE_ACK_CAPABILITY};
+   * an older one ignores it and counts each event delivered once it is sent.
+   */
+  liveAck?: boolean;
+}
+
 /** The capability a daemon names when an attached exec with `stdin` reads it from its channel. */
 export const EXEC_ATTACH_STDIN_CAPABILITY = "exec.attach-stdin.v1";
 
@@ -308,6 +325,8 @@ export class SealantClient {
   #closed = false;
   /** Unread events, and where some were lost. Holds at most `#maxQueuedEvents` events. */
   #eventQueue: Queued[] = [];
+  /** Whether events were lost since the last {@link SealantClient.ackLiveEvents}. */
+  #lostSinceLiveAck = false;
   #queuedEvents = 0;
   #queuedEventBytes = 0;
   #eventWaiters: EventWaiter[] = [];
@@ -1060,8 +1079,37 @@ export class SealantClient {
    *
    * Needs a daemon whose capabilities name {@link SPOOL_ACK_CAPABILITY}; an older one rejects it.
    */
-  async claimSpooledEvents(options: RequestOptions = {}): Promise<number> {
+  async claimSpooledEvents(options: ClaimSpooledOptions = {}): Promise<number> {
     return this.#spooled("eventsClaimSpooled", options);
+  }
+
+  /**
+   * Every live event this connection read with a `sequence` up to `throughSequence` is stored:
+   * sealantd may delete it. For a connection that claimed with `liveAck`
+   * ({@link ClaimSpooledOptions.liveAck}); a no-op on any other. Name a sequence of this run's
+   * live events, never one of a replayed event from an earlier run (their `runtimeId` differs);
+   * those are acknowledged with {@link SealantClient.ackSpooledEvents}.
+   *
+   * Where this connection lost events since its last ack ({@link EventsLaggedError}), the ack says
+   * so, and sealantd keeps every event it sent since then: claim again to get them. Calls
+   * awaited in turn reach sealantd in order.
+   *
+   * Needs a daemon whose capabilities name {@link LIVE_ACK_CAPABILITY}; an older one rejects it.
+   */
+  async ackLiveEvents(throughSequence: bigint, options: RequestOptions = {}): Promise<void> {
+    const lost = this.#lostSinceLiveAck;
+    this.#lostSinceLiveAck = false;
+    try {
+      okResult(
+        await this.request(
+          { case: "eventsAckLive", value: { throughSequence, lost } },
+          options,
+        ),
+      );
+    } catch (error) {
+      this.#lostSinceLiveAck ||= lost;
+      throw error;
+    }
   }
 
   /**
@@ -1074,15 +1122,16 @@ export class SealantClient {
 
   async #spooled(
     command: "eventsReplaySpooled" | "eventsClaimSpooled",
-    options: RequestOptions,
+    options: ClaimSpooledOptions,
   ): Promise<number> {
+    const { liveAck = false, ...request } = options;
     const result = resultValue(
       okResult(
         await this.request(
           command === "eventsClaimSpooled"
-            ? { case: "eventsClaimSpooled", value: {} }
+            ? { case: "eventsClaimSpooled", value: { liveAck } }
             : { case: "eventsReplaySpooled", value: {} },
-          options,
+          request,
         ),
       ),
       "spooledEventsReplayed",
@@ -1269,6 +1318,8 @@ export class SealantClient {
 
   /** sealantd says this connection fell behind its events. */
   #onLagged(lagged: EventsLagged): void {
+    // Events were lost even when every critical one was re-sent.
+    this.#lostSinceLiveAck = true;
     try {
       this.#onEventsLagged?.(lagged);
     } catch {
@@ -1282,6 +1333,7 @@ export class SealantClient {
 
   /** Record lost events at the end of the queue, merged into a gap already there. */
   #gap(source: "daemon" | "client", missed: bigint, afterSequence: bigint | undefined): void {
+    this.#lostSinceLiveAck = true;
     const last = this.#eventQueue.at(-1);
     const error =
       last?.kind === "gap"

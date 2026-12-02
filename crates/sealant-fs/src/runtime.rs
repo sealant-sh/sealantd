@@ -32,6 +32,8 @@ pub struct FilesystemRuntime {
     config: FilesystemConfig,
     baseline: Mutex<Option<Snapshot>>,
     watcher: Mutex<Option<WatcherHandle>>,
+    /// Held across [`FilesystemRuntime::start`], so two starts never both watch.
+    starting: Mutex<()>,
 }
 
 impl std::fmt::Debug for FilesystemRuntime {
@@ -51,18 +53,33 @@ impl FilesystemRuntime {
             config,
             baseline: Mutex::new(None),
             watcher: Mutex::new(None),
+            starting: Mutex::new(()),
         }
+    }
+
+    /// Whether the live watcher is running.
+    #[must_use]
+    pub fn is_watching(&self) -> bool {
+        self.watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     fn correlation(&self) -> Correlation {
         Correlation::new().execution(self.config.execution.attribution().0)
     }
 
-    /// Take the baseline snapshot and start the live watcher.
+    /// Take the baseline snapshot and start the live watcher. A no-op once it watches, so a
+    /// caller may start it again where the root may have just appeared.
     ///
     /// # Errors
     /// Returns a [`notify::Error`] if the watcher cannot start (e.g. the root is unreadable).
     pub fn start(&self) -> notify::Result<()> {
+        let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_watching() {
+            return Ok(());
+        }
         let baseline = snapshot(&self.config.root, &self.config.snapshot);
         self.bus.publish(
             &self.correlation(),

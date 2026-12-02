@@ -221,6 +221,9 @@ pub fn assemble(boot: &VmBootConfig, extras: &Extras) -> VmEnv {
             // The base disk is read-only: the journals' default under /var/lib cannot be made.
             env.entry("SEALANT_SESSION_JOURNAL_DIR".to_owned())
                 .or_insert_with(|| RECOVERY_JOURNAL_DIR.to_owned());
+            // Nor the spool's: a recovery runs nothing that publishes events worth keeping.
+            env.entry("SEALANT_SPOOL_DIR".to_owned())
+                .or_insert_with(|| "off".to_owned());
         }
     }
     VmEnv(env)
@@ -528,6 +531,10 @@ mod tests {
         );
         let config = crate::boot::BootConfig::load(&env).expect("recovery config");
         assert!(config.recovery);
+        assert_eq!(
+            config.control.spool_dir, None,
+            "no spool on the read-only base"
+        );
         let dirs = crate::boot::workspace_dirs(&config);
         assert!(!dirs.is_empty());
         for dir in &dirs {

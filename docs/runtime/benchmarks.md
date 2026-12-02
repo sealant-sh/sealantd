@@ -43,5 +43,5 @@ From `examples/demo.sh` and the e2e suite on a developer machine (debug builds; 
 ## Telemetry durability
 
 With `--spool-dir`, events are CRC32-checked, segment-rotated append records with crash recovery and
-replay to the client that asks of what no client received (`events.replaySpooled`, or `events.claimSpooled` with an explicit `events.ackSpooled`). The spool is bounded by `spoolLimitBytes` and evicts
+replay to the client that asks of what no client received (`events.replaySpooled`, or `events.claimSpooled` with an explicit `events.ackSpooled`), and a live sink's events are held until it acknowledges storing them (`events.ackLive`). The spool is bounded by `spoolLimitBytes` and evicts
 oldest-first under disk pressure. Covered by `sealant-eventlog` + `sealant-telemetry` tests.

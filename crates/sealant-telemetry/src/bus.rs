@@ -10,10 +10,13 @@
 //!   counts as delivered, and an ack may delete it, only when a sink ([`EventBus::sink`]: a client
 //!   that takes the spool's events, not one that only watches) was connected to receive it. One
 //!   broadcast while none was stops acks short of it until a claim has sent it
-//!   ([`EventBus::claim_backlog`]). On startup
-//!   the task holds the events an earlier run spooled and never acked (the backlog) the same way:
-//!   acks wait until a claim has sent them. The spool's disk limit still evicts the oldest, so a
-//!   workspace no client ever reads cannot fill its disk. Under queue pressure, low/normal events
+//!   ([`EventBus::claim_backlog`]). While a live sink ([`EventBus::live_sink`]) is connected, a
+//!   broadcast counts for nothing until that sink acks storing it ([`LiveSink::ack`]); one that
+//!   goes away first leaves what it never acked for the next claim. Before the task starts,
+//!   [`EventBus::start_delivery`] reads the events an earlier run spooled and never acked (the
+//!   backlog), and holds them the same way: acks wait until a claim has sent them. The spool's
+//!   disk limit still evicts the oldest, so a workspace no client ever reads cannot fill its
+//!   disk. Under queue pressure, low/normal events
 //!   are dropped with explicit `telemetry.dropped` accounting while critical events are delivered
 //!   inline so they are never silently lost.
 //!
@@ -21,7 +24,7 @@
 //! [`Subscription`] says so ([`EventDelivery::Lagged`]) and re-sends the critical events it missed,
 //! from the last [`RETAINED_CRITICAL`] the bus keeps.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -151,24 +154,32 @@ struct Missed {
     last: u64,
 }
 
-/// What a [`BacklogClaim`] sends, and whether one is out.
+/// What a [`BacklogClaim`] sends, whether one is out, and the live sinks connected.
 #[derive(Debug)]
 struct Replay {
     backlog: Backlog,
     missed: Option<Missed>,
     claimed: bool,
+    /// Each connected [`LiveSink`], by id: the first sequence broadcast to it that it has not
+    /// acked.
+    live: HashMap<u64, u64>,
+    /// The id the next [`LiveSink`] takes.
+    next_live: u64,
+    /// One past the highest sequence the delivery task has broadcast.
+    broadcast_end: u64,
 }
 
 impl Replay {
     fn miss(&mut self, sequence: u64) {
+        self.miss_range(sequence, sequence);
+    }
+
+    fn miss_range(&mut self, first: u64, last: u64) {
         self.missed = Some(match self.missed {
-            None => Missed {
-                first: sequence,
-                last: sequence,
-            },
+            None => Missed { first, last },
             Some(m) => Missed {
-                first: m.first.min(sequence),
-                last: m.last.max(sequence),
+                first: m.first.min(first),
+                last: m.last.max(last),
             },
         });
     }
@@ -189,17 +200,23 @@ struct Durable {
 
 impl Durable {
     /// The sequence an ack may delete up to, or `None` while nothing may go: an earlier run's
-    /// backlog not yet sent, or nothing delivered below this run's first missed event.
+    /// backlog not yet sent, or nothing delivered below this run's first missed event or below
+    /// the first event a live sink was sent and has not acked.
     fn ack_point(&self) -> Option<u64> {
         let replay = lock(&self.replay);
         if !matches!(replay.backlog, Backlog::Done) {
             return None;
         }
-        let delivered = self.delivered_end.load(Ordering::Relaxed).checked_sub(1)?;
-        match replay.missed {
-            None => Some(delivered),
-            Some(missed) => missed.first.checked_sub(1).map(|cap| cap.min(delivered)),
+        let mut point = self.delivered_end.load(Ordering::Relaxed).checked_sub(1)?;
+        if let Some(missed) = replay.missed {
+            point = point.min(missed.first.checked_sub(1)?);
         }
+        for &from in replay.live.values() {
+            if from < replay.broadcast_end {
+                point = point.min(from.checked_sub(1)?);
+            }
+        }
+        Some(point)
     }
 }
 
@@ -281,6 +298,9 @@ impl EventBus {
                     backlog: Backlog::Done,
                     missed: None,
                     claimed: false,
+                    live: HashMap::new(),
+                    next_live: 0,
+                    broadcast_end: 0,
                 }),
             })),
             sender,
@@ -289,8 +309,11 @@ impl EventBus {
         }
     }
 
-    /// Spawn the durable delivery task (no-op for a direct bus or if already started).
-    pub fn start_delivery(self: &Arc<Self>) {
+    /// Read the backlog an earlier run left, then spawn the durable delivery task (no-op for a
+    /// direct bus or if already started). Once this returns, [`EventBus::claim_backlog`] sees
+    /// the backlog: await it before accepting connections. The spool is read on a blocking
+    /// thread.
+    pub async fn start_delivery(self: &Arc<Self>) {
         let Delivery::Durable(durable) = &self.delivery else {
             return;
         };
@@ -303,6 +326,10 @@ impl EventBus {
             return;
         };
         let bus = self.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || bus.hold_backlog()).await {
+            tracing::error!(%error, "reading the spooled backlog failed");
+        }
+        let bus = self.clone();
         tokio::spawn(async move { bus.run_delivery(rx).await });
     }
 
@@ -310,9 +337,9 @@ impl EventBus {
         let Delivery::Durable(durable) = &self.delivery else {
             return;
         };
-        self.hold_backlog(durable);
         let mut flush = tokio::time::interval(durable.flush_interval);
         let mut last_drops = 0u64;
+        let mut failing = SpoolFailures::default();
         loop {
             tokio::select! {
                 maybe = rx.recv() => match maybe {
@@ -320,14 +347,17 @@ impl EventBus {
                     None => break,
                 },
                 _ = flush.tick() => {
-                    {
-                        // Only what a sink received, or a claim sent, may go.
-                        let ack = durable.ack_point();
-                        let mut spool = lock(&durable.spool);
-                        let _ = spool.flush();
-                        if let Some(up_to) = ack {
-                            let _ = spool.ack(up_to);
-                        }
+                    // Only what a sink received, or a claim sent, may go.
+                    let ack = durable.ack_point();
+                    let spool = durable.spool.clone();
+                    let flushed = tokio::task::spawn_blocking(move || {
+                        let mut spool = lock(&spool);
+                        (spool.flush(), ack.map(|up_to| spool.ack(up_to)))
+                    })
+                    .await;
+                    match flushed {
+                        Ok((flush, ack)) => failing.note(flush, ack),
+                        Err(error) => tracing::error!(%error, "the spool flush did not finish"),
                     }
                     let total = self.drops.total();
                     if total > last_drops {
@@ -341,7 +371,10 @@ impl EventBus {
 
     /// Keep the events an earlier run spooled and never acked for [`EventBus::claim_backlog`].
     /// Broadcasting them now would reach no one: no control connection is up this early in boot.
-    fn hold_backlog(&self, durable: &Durable) {
+    fn hold_backlog(&self) {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return;
+        };
         let mut guard = lock(&durable.spool);
         let spool = &mut *guard;
         // A spool written by an older daemon can hold `process.started` events with their argument
@@ -479,13 +512,59 @@ impl EventBus {
                 }
             }
         };
-        if self.broadcast(env) {
+        let to_sink = self.broadcast(env);
+        let mut replay = lock(&durable.replay);
+        replay.broadcast_end = replay.broadcast_end.max(seq.saturating_add(1));
+        if !replay.live.is_empty() {
+            // A live sink acks what it stores: until it does, the event stays
+            // ([`Durable::ack_point`]).
+        } else if to_sink {
             durable
                 .delivered_end
                 .fetch_max(seq.saturating_add(1), Ordering::Relaxed);
         } else if spooled {
             // No sink got it: no ack may delete it until a claim sends it.
-            lock(&durable.replay).miss(seq);
+            replay.miss(seq);
+        }
+    }
+
+    /// A live sink acked storing every event it was sent through `through`, and, with `lost`,
+    /// lost some it was sent since its last ack.
+    fn live_acked(&self, id: u64, through: u64, lost: bool) {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return;
+        };
+        let mut replay = lock(&durable.replay);
+        let end = replay.broadcast_end;
+        let Some(&from) = replay.live.get(&id) else {
+            return;
+        };
+        if lost && from < end {
+            // Which it lost is not known: every event since its last ack waits for a claim.
+            replay.miss_range(from, end - 1);
+        }
+        // Nothing past what was broadcast can be stored.
+        let Some(through) = through.min(end.saturating_sub(1)).checked_add(1) else {
+            return;
+        };
+        if end == 0 || through <= from {
+            return;
+        }
+        replay.live.insert(id, through);
+        durable.delivered_end.fetch_max(through, Ordering::Relaxed);
+    }
+
+    /// A live sink went away: what it was sent and never acked waits for a claim.
+    fn live_gone(&self, id: u64) {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return;
+        };
+        let mut replay = lock(&durable.replay);
+        let end = replay.broadcast_end;
+        if let Some(from) = replay.live.remove(&id)
+            && from < end
+        {
+            replay.miss_range(from, end - 1);
         }
     }
 
@@ -580,6 +659,7 @@ impl EventBus {
                 content: None,
                 artifact: None,
                 transform: None,
+                journal_sequence: None,
             }),
         );
     }
@@ -696,6 +776,33 @@ impl EventBus {
         Sink(self.sinks.clone())
     }
 
+    /// Count a subscriber as a live sink while the returned guard is held: a client that stores
+    /// the spool's events and says so ([`LiveSink::ack`]). While one is connected, an event the
+    /// bus broadcasts counts as delivered only once a live sink acks it; one a live sink never
+    /// acked before it went away stays spooled for [`EventBus::claim_backlog`]. `None` for a
+    /// direct bus, which spools nothing. Take it as [`EventBus::sink`] is taken.
+    #[must_use]
+    pub fn live_sink(self: &Arc<Self>) -> Option<LiveSink> {
+        let Delivery::Durable(durable) = &self.delivery else {
+            return None;
+        };
+        let mut replay = lock(&durable.replay);
+        let id = replay.next_live;
+        replay.next_live += 1;
+        let from = replay.broadcast_end;
+        replay.live.insert(id, from);
+        Some(LiveSink {
+            bus: self.clone(),
+            id,
+        })
+    }
+
+    /// Whether the bus spools what it publishes.
+    #[must_use]
+    pub fn is_durable(&self) -> bool {
+        matches!(self.delivery, Delivery::Durable(_))
+    }
+
     /// Total events published since startup.
     #[must_use]
     pub fn emitted(&self) -> u64 {
@@ -770,6 +877,71 @@ pub struct Sink(Arc<AtomicUsize>);
 impl Drop for Sink {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One connected live sink ([`EventBus::live_sink`]): what the bus broadcasts while it is held
+/// counts as delivered once it acks it. Dropping it hands what it never acked to the next claim.
+#[derive(Debug)]
+pub struct LiveSink {
+    bus: Arc<EventBus>,
+    id: u64,
+}
+
+impl LiveSink {
+    /// The client stored every event of this run it was sent with a sequence up to `through`. With
+    /// `lost`, it also lost some it was sent since its last ack (it fell behind): every event it
+    /// was sent since then stays spooled for the next claim. A `through` past what was broadcast
+    /// counts only what was.
+    pub fn ack(&self, through: u64, lost: bool) {
+        self.bus.live_acked(self.id, through, lost);
+    }
+}
+
+impl Drop for LiveSink {
+    fn drop(&mut self) {
+        self.bus.live_gone(self.id);
+    }
+}
+
+/// Whether the last periodic flush and ack failed, so each failure is logged once, when it
+/// starts, and once more when it clears.
+#[derive(Debug, Default)]
+struct SpoolFailures {
+    flush: bool,
+    ack: bool,
+}
+
+impl SpoolFailures {
+    fn note(&mut self, flush: std::io::Result<()>, ack: Option<std::io::Result<u64>>) {
+        match flush {
+            Err(error) if !self.flush => {
+                self.flush = true;
+                tracing::warn!(%error, "the spool could not be synced to disk; retrying");
+            }
+            Err(_) => {}
+            Ok(()) if self.flush => {
+                self.flush = false;
+                tracing::info!("the spool syncs to disk again");
+            }
+            Ok(()) => {}
+        }
+        match ack {
+            Some(Err(error)) if !self.ack => {
+                self.ack = true;
+                tracing::warn!(
+                    %error,
+                    "acknowledged spool segments could not be deleted; they stay counted and \
+                     the next flush retries"
+                );
+            }
+            Some(Err(_)) | None => {}
+            Some(Ok(_)) if self.ack => {
+                self.ack = false;
+                tracing::info!("acknowledged spool segments are deleted again");
+            }
+            Some(Ok(_)) => {}
+        }
     }
 }
 
@@ -951,7 +1123,7 @@ mod tests {
             Duration::from_millis(50),
         ));
         let mut rx = bus.subscribe();
-        bus.start_delivery();
+        bus.start_delivery().await;
 
         bus.publish(
             &Correlation::new(),
@@ -1039,7 +1211,7 @@ mod tests {
         // A subscriber up before the start, as nothing is at boot, still gets none of them: they
         // are not broadcast into an empty room.
         let mut early = bus.subscribe();
-        bus.start_delivery();
+        bus.start_delivery().await;
         let mut first = claim(&bus).await;
         assert!(early.try_recv().is_err());
         assert!(bus.claim_backlog().is_none(), "one claim at a time");
@@ -1100,7 +1272,7 @@ mod tests {
         ));
         // A subscriber that only watches (the boot supervisor, an observer) is no sink.
         let mut internal = bus.subscription();
-        bus.start_delivery();
+        bus.start_delivery().await;
         let missed: Vec<_> = (0..3).map(|_| publish(&bus, exited())).collect();
         for id in &missed {
             assert_eq!(&event(next(&mut internal).await).event_id, id);
@@ -1150,13 +1322,166 @@ mod tests {
         ));
         let mut client = bus.subscription();
         let _sink = bus.sink();
-        bus.start_delivery();
+        bus.start_delivery().await;
         for _ in 0..3 {
             let id = publish(&bus, exited());
             assert_eq!(event(next(&mut client).await).event_id, id);
         }
         segments_become(dir.path(), 1).await;
         assert!(bus.claim_backlog().is_none(), "nothing was missed");
+    }
+
+    fn tiny_bus(dir: &std::path::Path) -> Arc<EventBus> {
+        let rt = new_runtime_id();
+        Arc::new(EventBus::durable(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            64,
+            // One event per segment, so an ack that reached any of them would delete it.
+            tiny_spool(dir.into()),
+            Duration::from_millis(5),
+        ))
+    }
+
+    /// A live sink's events are not deleted for being broadcast to it, however many flush ticks
+    /// pass, even with an ordinary sink connected too: only its ack lets them go, and only as
+    /// far as it acks.
+    #[tokio::test]
+    async fn a_live_sinks_events_stay_spooled_until_it_acks_storing_them() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let bus = tiny_bus(dir.path());
+        let mut client = bus.subscription();
+        let live = bus.live_sink().expect("a durable bus");
+        let _watcher_sink = bus.sink();
+        bus.start_delivery().await;
+        let mut sequences = Vec::new();
+        for _ in 0..4 {
+            let id = publish(&bus, exited());
+            let env = event(next(&mut client).await);
+            assert_eq!(env.event_id, id);
+            sequences.push(env.sequence.get());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 4, "broadcast alone deletes nothing");
+
+        // Stored through the second: the first two go, the rest stay.
+        live.ack(sequences[1], false);
+        segments_become(dir.path(), 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 2);
+        assert!(bus.claim_backlog().is_none(), "nothing was lost");
+
+        live.ack(sequences[3], false);
+        segments_become(dir.path(), 1).await;
+    }
+
+    /// A live sink that goes away before acking, or that says it lost some, leaves what it never
+    /// acked for the next claim, which sends exactly those.
+    #[tokio::test]
+    async fn what_a_live_sink_never_acked_waits_for_the_next_claim() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let bus = tiny_bus(dir.path());
+        let mut client = bus.subscription();
+        let live = bus.live_sink().expect("a durable bus");
+        bus.start_delivery().await;
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            publish(&bus, exited());
+            events.push(event(next(&mut client).await));
+        }
+        live.ack(events[0].sequence.get(), false);
+        segments_become(dir.path(), 2).await;
+        // Gone with two unacked: an ordinary sink that comes next acks nothing below them.
+        drop(live);
+        let _sink = bus.sink();
+        publish(&bus, exited());
+        next(&mut client).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 3);
+        let mut returned = claim(&bus).await;
+        let sent: Vec<_> = drain(&mut returned)
+            .into_iter()
+            .map(|e| e.event_id)
+            .collect();
+        assert_eq!(
+            sent,
+            vec![events[1].event_id.clone(), events[2].event_id.clone()]
+        );
+        returned.finish();
+        segments_become(dir.path(), 1).await;
+
+        // An ack that says it lost some keeps every event since the last ack, even the ones it
+        // acks, until a claim sends them again.
+        let live = bus.live_sink().expect("a durable bus");
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            publish(&bus, exited());
+            events.push(event(next(&mut client).await));
+        }
+        live.ack(events[2].sequence.get(), true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 3);
+        let mut lost = claim(&bus).await;
+        let sent: Vec<_> = drain(&mut lost).into_iter().map(|e| e.event_id).collect();
+        assert_eq!(
+            sent,
+            events
+                .iter()
+                .map(|e| e.event_id.clone())
+                .collect::<Vec<_>>()
+        );
+        lost.finish();
+        segments_become(dir.path(), 1).await;
+    }
+
+    /// An earlier run's sequences overlap this run's: a claim that sends a backlog whose highest
+    /// sequence is above what a live sink was sent deletes none of the live sink's unacked events.
+    #[tokio::test]
+    async fn an_earlier_runs_backlog_does_not_ack_a_live_sinks_events() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let rt = new_runtime_id();
+        {
+            let mut spool = tiny_spool(dir.path().into());
+            let seed = EventBus::new(
+                rt.clone(),
+                Arc::new(Clock::new()),
+                Arc::new(IdGenerator::new(&rt)),
+                8,
+            );
+            for _ in 0..10 {
+                let envelope = seed.build_envelope(
+                    &Correlation::new(),
+                    CaptureMethod::Internal,
+                    Confidence::Observed,
+                    exited(),
+                );
+                let bytes = sealant_protocol::encode_event(&envelope);
+                spool
+                    .append(envelope.sequence.get(), 0, &bytes)
+                    .expect("append");
+            }
+            spool.flush().expect("flush");
+        }
+        let bus = tiny_bus(dir.path());
+        let mut client = bus.subscription();
+        let live = bus.live_sink().expect("a durable bus");
+        bus.start_delivery().await;
+        // Claimable the moment the start returns: no wait for a background read.
+        let mut backlog = bus.claim_backlog().expect("the earlier run's backlog");
+        assert_eq!(drain(&mut backlog).len(), 10);
+        let mut last = None;
+        for _ in 0..2 {
+            publish(&bus, exited());
+            last = Some(event(next(&mut client).await).sequence.get());
+        }
+        backlog.finish();
+        // Segments go oldest first, and this run's unacked event 0 is behind the backlog's
+        // sequences: nothing may go yet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(segments(dir.path()), 12);
+        live.ack(last.expect("two events"), false);
+        segments_become(dir.path(), 1).await;
     }
 
     #[test]
@@ -1228,7 +1553,7 @@ mod tests {
             Duration::from_millis(50),
         ));
         let mut rx = bus.subscribe();
-        bus.start_delivery();
+        bus.start_delivery().await;
         bus.publish(
             &Correlation::new(),
             CaptureMethod::Internal,
@@ -1297,7 +1622,7 @@ mod tests {
             tiny(dir.path().into()),
             Duration::from_millis(50),
         ));
-        bus.start_delivery();
+        bus.start_delivery().await;
         let replayed = drain(&mut claim(&bus).await);
         assert_eq!(replayed.len(), seeded.len());
         for (replayed, envelope) in replayed.iter().zip(&seeded) {

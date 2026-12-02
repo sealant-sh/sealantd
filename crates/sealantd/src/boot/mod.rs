@@ -650,7 +650,7 @@ async fn boot_serve(
     crate::app::spawn_signal_listener(runtime.clone());
     crate::app::spawn_heartbeat(runtime.clone());
     sealant_process::platform::spawn_orphan_reaper();
-    runtime.start_telemetry();
+    runtime.start_telemetry().await;
     runtime.start_filesystem();
     let network_mode = runtime.start_network().await;
     if network_mode != NetworkMode::Off {
@@ -668,6 +668,8 @@ async fn boot_serve(
         let code = boot_failure(&config);
         return shutdown_before_control(&runtime, code).await;
     }
+    // A standby's working directory is there once bound: watch it now.
+    runtime.attach_filesystem().await;
 
     // A recovery boot: nothing is admitted from the start — no exec, session or SFTP bridge
     // may write to the disk being saved — and nothing below runs but the capture engine.
@@ -1308,6 +1310,8 @@ mod tests {
         config.workspace.workspace_root = tmp.path().to_owned();
         config.workspace.working_directory = tmp.path().to_owned();
         config.control.session_journal_dir = tmp.path().join("journals");
+        // A spooling bus delivers only once telemetry is started, which this test does not.
+        config.control.spool_dir = None;
         config.control.socket = tmp.path().join("control.sock");
         if missing_shell {
             config.shells.bash = tmp.path().join("missing-shell");

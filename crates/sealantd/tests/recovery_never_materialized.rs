@@ -20,6 +20,7 @@ fn recover(base: &Path, disk: &Path) -> Output {
         .env("SEALANT_WORKING_DIRECTORY", disk)
         .env("SEALANT_CONTROL_SOCKET", base.join("run/control.sock"))
         .env("SEALANT_SESSION_JOURNAL_DIR", base.join("journals"))
+        .env("SEALANT_SPOOL_DIR", base.join("spool"))
         .env("SEALANT_OS_FAMILY", "fedora")
         .env(
             "SEALANT_HARNESS_LAUNCH_COMMAND",

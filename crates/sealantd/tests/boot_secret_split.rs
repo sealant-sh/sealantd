@@ -87,7 +87,7 @@ async fn recv<R: AsyncRead + Unpin>(reader: &mut R) -> ServerMessage {
 
 /// The runtime a boot starts, from boot's environment and a secret environment file that
 /// holds `DB_PW`.
-fn boot_runtime(tmp: &Path) -> Arc<Runtime> {
+async fn boot_runtime(tmp: &Path) -> Arc<Runtime> {
     let secrets = tmp.join("secrets.json");
     std::fs::write(&secrets, format!(r#"{{"DB_PW":"{SECRET}"}}"#)).expect("secret env file");
     std::fs::create_dir_all(tmp.join("repo")).expect("working directory");
@@ -120,7 +120,7 @@ fn boot_runtime(tmp: &Path) -> Arc<Runtime> {
         into_runtime_config(&config, &secret_env),
         Arc::new(ShutdownSignal::new(1000)),
     );
-    runtime.start_telemetry();
+    runtime.start_telemetry().await;
     runtime.mark_healthy();
     runtime
 }
@@ -128,7 +128,7 @@ fn boot_runtime(tmp: &Path) -> Arc<Runtime> {
 #[tokio::test]
 async fn a_boot_secret_split_across_writes_never_reaches_the_spool_or_a_journal() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let runtime = boot_runtime(tmp.path());
+    let runtime = boot_runtime(tmp.path()).await;
     let (_shutdown, shutdown_rx) = watch::channel(false);
     let (mut client, server) = tokio::io::duplex(1 << 20);
     let (server_read, server_write) = tokio::io::split(server);

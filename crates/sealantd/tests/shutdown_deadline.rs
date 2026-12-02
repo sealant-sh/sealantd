@@ -123,6 +123,10 @@ fn a_shutdown_whose_store_is_down_exits_75_at_its_deadline_with_staging_kept() {
             "SEALANT_SESSION_JOURNAL_DIR",
             &base.join("journals").display().to_string(),
         ),
+        (
+            "SEALANT_SPOOL_DIR",
+            &base.join("spool").display().to_string(),
+        ),
         ("SEALANT_OS_FAMILY", "fedora"),
         ("SEALANT_LOGIN_SHELL_PATH", "/bin/sh"),
         ("SEALANT_SHUTDOWN_GRACE_MS", "1000"),

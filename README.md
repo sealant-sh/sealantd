@@ -135,20 +135,25 @@ The daemon runs as root, and so does every process it starts, unless the request
 - `exec` and `openSession` take `secretEnv`: variables for the process they start and no other,
   each value masked in everything recorded of that process. A refused entry starts nothing, and
   the error names its index and rule, never its name or value.
-- With a spool (`--spool-dir`), what no client took stays spooled: what an earlier run spooled, and
+- With a spool (`--spool-dir`; `sealantd boot` spools by default, to `SEALANT_SPOOL_DIR`, else
+  beside the session journals, `/var/lib/sealantd/spool` for root, and `SEALANT_SPOOL_DIR=off`
+  spools nothing), what no client took stays spooled: what an earlier run spooled, and
   what this run spooled while no connection that asks for the spool was open (one that only watches
   events does not count). `events.replaySpooled` sends it once to
   the connection that asks (`events.spool-replay.v1`). `events.claimSpooled` sends it the same way
   and keeps it spooled until that connection sends `events.ackSpooled`; one that closes first hands
-  it back for the next ask (`events.spool-ack.v1`). The spool's size limit still evicts the oldest.
+  it back for the next ask (`events.spool-ack.v1`). With `liveAck`, the connection is a live sink:
+  a live event sent to it stays spooled until it says, with `events.ackLive`, that it stored it, and
+  goes to the next claim if it closes first (`events.live-ack.v1`). The spool's size limit still
+  evicts the oldest. A daemon that spools nothing names none of these capabilities.
 - A connection that falls behind the events gets an `EventsLagged` notice where it missed some,
   then the critical ones among them (`process.exited` and the like) that the daemon still holds
   (`events.lagged.v1`).
-- `runtime.getCapabilities` names `dotfiles.user`, `events.lagged.v1`, `events.spool-ack.v1`,
+- `runtime.getCapabilities` names `dotfiles.user`, `events.lagged.v1`, `events.live-ack.v1`, `events.spool-ack.v1`,
   `events.spool-replay.v1`, `exec.user`, `forward.owner`, `process.secret-env.v1`, `restore.owner_map` and `sftp.user` in
   `supports`.
-  `sealantd capabilities --json` prints the same, with the version, without booting, for an image
-  build to record.
+  `sealantd capabilities --json` prints the same, as a daemon that spools reports it, with the
+  version, without booting, for an image build to record.
 
 ## Capture store: what sealant and Mend rely on
 

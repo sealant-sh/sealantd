@@ -31,7 +31,7 @@ async fn the_offline_report_is_the_booted_one() {
         printed,
         format!(
             "{{\"schemaVersion\":{},\"daemonVersion\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\
-             \"supports\":[\"dotfiles.user\",\"events.lagged.v1\",\"events.spool-ack.v1\",\
+             \"supports\":[\"dotfiles.user\",\"events.lagged.v1\",\"events.live-ack.v1\",\"events.spool-ack.v1\",\
              \"events.spool-replay.v1\",\"exec.attach-stdin.v1\",\"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
              \"sftp.user\"]}}\n",
             sealant_protocol::SCHEMA_VERSION,
@@ -43,10 +43,14 @@ async fn the_offline_report_is_the_booted_one() {
     let offline: serde_json::Value =
         serde_json::from_slice(&offline.stdout).expect("one JSON object");
 
+    // Booted the way a workspace boots: spooling events, so it can replay them.
+    let spool = tempfile::tempdir().expect("tmp");
     let (mut child, _spawned) = sealant_process::spawn::spawn_tokio(
         tokio::process::Command::new(exe)
             .args(["--stdio", "--log-level", "off", "--workspace"])
             .arg(std::env::temp_dir())
+            .arg("--spool-dir")
+            .arg(spool.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -79,6 +83,7 @@ async fn the_offline_report_is_the_booted_one() {
     assert_eq!(supports, booted.supports);
     for name in [
         "events.lagged.v1",
+        "events.live-ack.v1",
         "events.spool-ack.v1",
         "events.spool-replay.v1",
         "exec.attach-stdin.v1",

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sealant_control::{ConnHandle, ControlService, EventSubscription};
@@ -60,16 +60,25 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   while no connection that asks for the spool was open.
 /// - `events.spool-ack.v1`: `events.claimSpooled` sends the same, and keeps it spooled until the
 ///   connection sends `events.ackSpooled`; one that closes first hands it back.
+/// - `events.live-ack.v1`: `events.claimSpooled` with `liveAck` makes the connection a live sink
+///   ([`sealant_telemetry::EventBus::live_sink`]): a live event sent to it stays spooled until
+///   it says, with `events.ackLive`, that it stored it, and goes to the next claim if it closes
+///   first.
+///
+/// The three `events.*spool*` and `events.live-ack.v1` names ([`SPOOL_SUPPORTS`]) are reported
+/// only while the daemon spools events: a spool directory is set and opened.
 /// - `sftp.user`: `openSftp` takes a `user` too: the `sftp-server` runs as them, admitted as for
 ///   `exec`.
 /// - `restore.owner_map`: a capture restore takes an owner map (`SEALANT_CAPTURE_OWNER_MAP`),
 ///   gives each person's saved directory to their uid and the worktree to the group
 ///   ([`sealant_capture::owners`]), and sets the group's default ACLs at preparation.
 ///
-/// `sealantd capabilities --json` prints the same list without booting.
+/// `sealantd capabilities --json` prints the whole list without booting: what a daemon that
+/// spools reports.
 pub const SUPPORTS: &[&str] = &[
     "dotfiles.user",
     "events.lagged.v1",
+    "events.live-ack.v1",
     "events.spool-ack.v1",
     "events.spool-replay.v1",
     "exec.attach-stdin.v1",
@@ -79,6 +88,24 @@ pub const SUPPORTS: &[&str] = &[
     "restore.owner_map",
     "sftp.user",
 ];
+
+/// The [`SUPPORTS`] names that hold only while the daemon spools events.
+pub const SPOOL_SUPPORTS: &[&str] = &[
+    "events.live-ack.v1",
+    "events.spool-ack.v1",
+    "events.spool-replay.v1",
+];
+
+/// The prefix of the closer key under which a connection holds its live sink, followed by the
+/// sink's number in [`Runtime`]'s `live_sinks`.
+const LIVE_SINK: &str = "live-sink:";
+
+/// The degradation a daemon reports while its working directory is not there to watch yet (a
+/// standby before its bind).
+pub const FS_WATCH_WAITING: &str = "filesystem-watch-waiting";
+
+/// The degradation a daemon reports when its filesystem watch could not start.
+pub const FS_WATCH_FAILED: &str = "filesystem-watch-failed";
 
 /// The closer key under which a connection holds an `events.claimSpooled` claim. Channel ids
 /// the daemon mints never take it.
@@ -93,7 +120,6 @@ pub const SWEEP_MARK_ENV: &str = "SEALANTD_SWEEP_MARK";
 
 /// A mark no process holds.
 fn new_unit_mark() -> u64 {
-    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -260,6 +286,11 @@ pub struct Runtime {
     /// `events.ackSpooled`. The connection's closer ([`HELD_SPOOL_CLAIM`]) drops it, which hands
     /// them back for the next ask.
     held_spool_claim: Arc<Mutex<Option<sealant_telemetry::BacklogClaim>>>,
+    /// The live sinks connections hold, by number. A connection's closer ([`LIVE_SINK`]) drops
+    /// its own, which hands what it never acked to the next claim.
+    live_sinks: Arc<Mutex<HashMap<u64, sealant_telemetry::LiveSink>>>,
+    /// The number the next live sink takes.
+    next_live_sink: AtomicU64,
     /// The last quiesce's outcome (`None`: none ran; `Some(None)`: every writer stopped). A
     /// final flush asked again after one that stopped every writer does not quiesce again:
     /// admission is closed, and nothing is left to stop.
@@ -395,6 +426,8 @@ impl Runtime {
             sweep_exempt_file: Mutex::new(None),
             recovery: AtomicBool::new(false),
             held_spool_claim: Arc::default(),
+            live_sinks: Arc::default(),
+            next_live_sink: AtomicU64::new(0),
             features,
             pidfd_supported,
             subreaper: AtomicBool::new(subreaper),
@@ -1170,25 +1203,80 @@ impl Runtime {
         );
     }
 
-    /// Start the durable telemetry delivery task (replays the spool, then delivers live events).
-    /// No-op for a direct (non-durable) bus. Requires a Tokio runtime.
-    pub fn start_telemetry(&self) {
-        self.bus.start_delivery();
+    /// Read what an earlier run spooled, then start the durable telemetry delivery task. Await
+    /// it before serving: a claim sees the backlog from then on. No-op for a direct
+    /// (non-durable) bus. Requires a Tokio runtime.
+    pub async fn start_telemetry(&self) {
+        self.bus.start_delivery().await;
     }
 
-    /// Start filesystem observation if enabled (baseline snapshot + live watch). A start failure
-    /// is loud: it downgrades the advertised feature states and health so a record consumer can
-    /// see that file evidence is missing, instead of silently producing zero file events.
+    /// Start filesystem observation if enabled and not yet running (baseline snapshot + live
+    /// watch). A standby's working directory appears only when it is bound: until then
+    /// observation waits, health says so ([`FS_WATCH_WAITING`]), and a bind starts it
+    /// ([`Runtime::attach_filesystem`]). A start failure is loud: it downgrades the advertised
+    /// feature states and health so a record consumer can see that file evidence is missing,
+    /// instead of silently producing zero file events.
     pub fn start_filesystem(&self) {
-        if !self.config.watch_filesystem {
+        if !self.filesystem_pending() {
             return;
         }
-        if let Err(error) = self.filesystem.start() {
-            tracing::error!(%error, root = %self.config.workspace_root.display(),
-                "filesystem watch failed to start; file evidence will be missing");
-            self.status.add_degradation("filesystem-watch-failed");
-            self.set_feature(Feature::FilesystemDiffing, false);
-            self.set_feature(Feature::LiveFilesystemWatching, false);
+        self.filesystem_started(self.filesystem.start());
+    }
+
+    /// [`Runtime::start_filesystem`] with the snapshot on a blocking thread, for where the
+    /// working directory may have just appeared (a bind). Returns once the watch is up, so
+    /// what is written after it is observed.
+    pub async fn attach_filesystem(&self) {
+        if !self.filesystem_pending() {
+            return;
+        }
+        let filesystem = self.filesystem.clone();
+        match tokio::task::spawn_blocking(move || filesystem.start()).await {
+            Ok(started) => self.filesystem_started(started),
+            Err(error) => tracing::error!(%error, "filesystem watch start did not finish"),
+        }
+    }
+
+    /// Whether observation is on, not yet running, and its root is there to watch. A missing
+    /// root says observation waits for it.
+    fn filesystem_pending(&self) -> bool {
+        if !self.config.watch_filesystem || self.filesystem.is_watching() {
+            return false;
+        }
+        if self.config.workspace_root.exists() {
+            return true;
+        }
+        if !self
+            .status
+            .degradation_reasons()
+            .iter()
+            .any(|r| r == FS_WATCH_WAITING)
+        {
+            tracing::info!(root = %self.config.workspace_root.display(),
+                "the working directory is not there yet; file watching starts once it is bound");
+        }
+        self.status.add_degradation(FS_WATCH_WAITING);
+        self.set_feature(Feature::FilesystemDiffing, false);
+        self.set_feature(Feature::LiveFilesystemWatching, false);
+        false
+    }
+
+    fn filesystem_started(&self, started: Result<(), impl std::fmt::Display>) {
+        match started {
+            Ok(()) => {
+                self.status.remove_degradation(FS_WATCH_WAITING);
+                self.status.remove_degradation(FS_WATCH_FAILED);
+                self.set_feature(Feature::FilesystemDiffing, true);
+                self.set_feature(Feature::LiveFilesystemWatching, true);
+            }
+            Err(error) => {
+                tracing::error!(%error, root = %self.config.workspace_root.display(),
+                    "filesystem watch failed to start; file evidence will be missing");
+                self.status.remove_degradation(FS_WATCH_WAITING);
+                self.status.add_degradation(FS_WATCH_FAILED);
+                self.set_feature(Feature::FilesystemDiffing, false);
+                self.set_feature(Feature::LiveFilesystemWatching, false);
+            }
         }
     }
 
@@ -1331,7 +1419,11 @@ impl Runtime {
                 pipe_sessions: true,
             },
             limits: self.config.limits,
-            supports: SUPPORTS.iter().map(|s| (*s).to_owned()).collect(),
+            supports: SUPPORTS
+                .iter()
+                .filter(|name| self.bus.is_durable() || !SPOOL_SUPPORTS.contains(name))
+                .map(|s| (*s).to_owned())
+                .collect(),
             person_capabilities: match sealant_process::identity::fowner_withheld() {
                 None => vec!["CAP_FOWNER".to_owned()],
                 Some(_) => Vec::new(),
@@ -1561,7 +1653,11 @@ impl Runtime {
                 mount_path,
                 subpath,
             } => match self.binds.bind(&mount_path, &subpath) {
-                Ok(()) => ControlResponse::accepted(rid),
+                Ok(()) => {
+                    // A standby's working directory is there from its first bind on.
+                    self.attach_filesystem().await;
+                    ControlResponse::accepted(rid)
+                }
                 Err(error) => ControlResponse::error(rid, error),
             },
             Command::CaptureNow { kind } => match self.capture() {
@@ -1671,8 +1767,9 @@ impl Runtime {
             | Command::OpenSftp(_)
             | Command::CloseSftp { .. }
             | Command::EventsReplaySpooled
-            | Command::EventsClaimSpooled
-            | Command::EventsAckSpooled => ControlResponse::error(
+            | Command::EventsClaimSpooled { .. }
+            | Command::EventsAckSpooled
+            | Command::EventsAckLive { .. } => ControlResponse::error(
                 rid,
                 ControlError::unknown_command(
                     "streaming command requires a connection-scoped writer".to_owned(),
@@ -1685,7 +1782,9 @@ impl Runtime {
     /// received, then say how many. A connection that closes first, or a spool that cannot be
     /// read, hands the whole backlog back for the next ask ([`BacklogClaim`]). With `hold`
     /// (`events.claimSpooled`), the events stay spooled until the connection acknowledges them
-    /// (`events.ackSpooled`), and go back for the next ask if it closes first.
+    /// (`events.ackSpooled`), and go back for the next ask if it closes first. With `live_ack`,
+    /// the connection becomes a live sink (`events.ackLive`) instead of an ordinary one. The
+    /// spool is read on blocking threads.
     ///
     /// [`BacklogClaim`]: sealant_telemetry::BacklogClaim
     async fn replay_spooled(
@@ -1693,33 +1792,67 @@ impl Runtime {
         rid: sealant_protocol::RequestId,
         conn: &ConnHandle,
         hold: bool,
+        live_ack: bool,
     ) -> ControlResponse {
+        /// Spooled events read per blocking task.
+        const BATCH: usize = 256;
         let replayed = |events| {
             ControlResponse::ok_with(
                 rid.clone(),
                 CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events }),
             )
         };
-        // A connection that asks for the spool takes its events from now on: what is broadcast
-        // while it is connected counts as delivered. One that only watches never does.
-        let sink = self.bus.sink();
-        conn.register_closer(ChannelId::new(SPOOL_SINK), Box::new(move || drop(sink)))
-            .await;
-        // The connection's closers may have run before this one was registered: a sink left
-        // behind would count every later event delivered.
-        if conn.closed.is_cancelled()
-            && let Some(release) = conn.take_closer(&ChannelId::new(SPOOL_SINK)).await
-        {
-            release();
+        if !(live_ack && self.hold_live_sink(conn).await) {
+            // A connection that asks for the spool takes its events from now on: what is
+            // broadcast while it is connected counts as delivered. One that only watches never
+            // does.
+            let sink = self.bus.sink();
+            conn.register_closer(ChannelId::new(SPOOL_SINK), Box::new(move || drop(sink)))
+                .await;
+            // The connection's closers may have run before this one was registered: a sink left
+            // behind would count every later event delivered.
+            if conn.closed.is_cancelled()
+                && let Some(release) = conn.take_closer(&ChannelId::new(SPOOL_SINK)).await
+            {
+                release();
+            }
         }
-        let Some(mut claim) = self.bus.claim_backlog() else {
+        let bus = self.bus.clone();
+        let Ok(Some(mut claim)) = tokio::task::spawn_blocking(move || bus.claim_backlog()).await
+        else {
             return replayed(0);
         };
         let mut events = 0;
         loop {
-            let env = match claim.next_event() {
-                Ok(Some(env)) => env,
-                Ok(None) => break,
+            let (back, read) = match tokio::task::spawn_blocking(move || {
+                let mut batch = Vec::new();
+                let read = loop {
+                    if batch.len() == BATCH {
+                        break Ok(());
+                    }
+                    match claim.next_event() {
+                        Ok(Some(env)) => batch.push(env),
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(error),
+                    }
+                };
+                (claim, read.map(|()| batch))
+            })
+            .await
+            {
+                Ok(read) => read,
+                Err(error) => {
+                    // The claim went with the task: its events wait for the next ask.
+                    tracing::error!(%error, "reading spooled events did not finish");
+                    return ControlResponse::error(
+                        rid,
+                        ControlError::internal("the spooled events could not be read"),
+                    );
+                }
+            };
+            claim = back;
+            let batch = match read {
+                Ok(batch) => batch,
                 Err(error) => {
                     tracing::warn!(%error, "spooled events could not be read; they stay spooled");
                     return ControlResponse::error(
@@ -1728,17 +1861,22 @@ impl Runtime {
                     );
                 }
             };
-            let sent = tokio::select! {
-                () = conn.closed.cancelled() => false,
-                sent = conn.out_tx.send(ServerMessage::Event(env)) => sent.is_ok(),
-            };
-            if !sent {
-                return ControlResponse::error(
-                    rid,
-                    ControlError::internal("the connection closed during the replay"),
-                );
+            if batch.is_empty() {
+                break;
             }
-            events += 1;
+            for env in batch {
+                let sent = tokio::select! {
+                    () = conn.closed.cancelled() => false,
+                    sent = conn.out_tx.send(ServerMessage::Event(env)) => sent.is_ok(),
+                };
+                if !sent {
+                    return ControlResponse::error(
+                        rid,
+                        ControlError::internal("the connection closed during the replay"),
+                    );
+                }
+                events += 1;
+            }
         }
         if hold && events > 0 {
             self.hold_spool_claim(claim, conn).await;
@@ -1749,6 +1887,69 @@ impl Runtime {
             tracing::info!(events, hold, "replayed spooled events to a client");
         }
         replayed(events)
+    }
+
+    /// The number of the live sink `conn` holds, if it holds one.
+    async fn live_sink_of(conn: &ConnHandle) -> Option<u64> {
+        conn.closers
+            .lock()
+            .await
+            .keys()
+            .find_map(|key| key.as_str().strip_prefix(LIVE_SINK)?.parse().ok())
+    }
+
+    /// Make `conn` a live sink, unless it is one already. `false` when the bus spools nothing,
+    /// so has none.
+    async fn hold_live_sink(&self, conn: &ConnHandle) -> bool {
+        if Self::live_sink_of(conn).await.is_some() {
+            return true;
+        }
+        let Some(sink) = self.bus.live_sink() else {
+            return false;
+        };
+        let number = self.next_live_sink.fetch_add(1, Ordering::Relaxed);
+        self.live_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(number, sink);
+        let sinks = self.live_sinks.clone();
+        let release = move || {
+            sinks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&number);
+        };
+        let key = ChannelId::new(format!("{LIVE_SINK}{number}"));
+        conn.register_closer(key.clone(), Box::new(release)).await;
+        // The connection's closers may have run before this one was registered: a live sink
+        // left behind would hold every later event.
+        if conn.closed.is_cancelled()
+            && let Some(release) = conn.take_closer(&key).await
+        {
+            release();
+        }
+        true
+    }
+
+    /// `events.ackLive`: the live sink this connection holds stored what it was sent through
+    /// `through`, and with `lost`, lost some since its last ack.
+    async fn ack_live(
+        &self,
+        rid: sealant_protocol::RequestId,
+        conn: &ConnHandle,
+        through: u64,
+        lost: bool,
+    ) -> ControlResponse {
+        if let Some(number) = Self::live_sink_of(conn).await
+            && let Some(sink) = self
+                .live_sinks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&number)
+        {
+            sink.ack(through, lost);
+        }
+        ControlResponse::accepted(rid)
     }
 
     /// Keep `claim` until `conn` acknowledges it, or drop it (handing its events back) when
@@ -2128,9 +2329,15 @@ impl Runtime {
                 conn.deregister_channel(&channel_id).await;
                 ControlResponse::accepted(rid)
             }
-            Command::EventsReplaySpooled => self.replay_spooled(rid, conn, false).await,
-            Command::EventsClaimSpooled => self.replay_spooled(rid, conn, true).await,
+            Command::EventsReplaySpooled => self.replay_spooled(rid, conn, false, false).await,
+            Command::EventsClaimSpooled { live_ack } => {
+                self.replay_spooled(rid, conn, true, live_ack).await
+            }
             Command::EventsAckSpooled => self.ack_spooled(rid, conn).await,
+            Command::EventsAckLive {
+                through_sequence,
+                lost,
+            } => self.ack_live(rid, conn, through_sequence.get(), lost).await,
 
             // Unreachable: handle_on_connection only routes the streaming commands here.
             other => ControlResponse::error(
@@ -2214,8 +2421,9 @@ impl ControlService for Runtime {
             | Command::OpenSftp(_)
             | Command::CloseSftp { .. }
             | Command::EventsReplaySpooled
-            | Command::EventsClaimSpooled
-            | Command::EventsAckSpooled => self.dispatch_streaming(request, conn).await,
+            | Command::EventsClaimSpooled { .. }
+            | Command::EventsAckSpooled
+            | Command::EventsAckLive { .. } => self.dispatch_streaming(request, conn).await,
             Command::Exec(args) if args.attach => self.dispatch_streaming(request, conn).await,
             _ => self.dispatch(request).await,
         }
@@ -2312,6 +2520,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A standby boots before its working directory exists: file watching waits, and health says
+    /// so, until the directory is bound; then a change in it is observed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standbys_file_watch_starts_once_its_working_directory_is_bound() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let worktree = tmp.path().join("roots/wt-a");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        let repo = tmp.path().join("repo");
+        let mut config = RuntimeConfig::new(new_runtime_id());
+        config.workspace_root.clone_from(&repo);
+        config.watch_filesystem = true;
+        config.session_journal_dir = Some(tmp.path().join(".journal"));
+        let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(2_000)));
+        runtime.mark_healthy();
+        let mut rx = runtime.bus.subscribe();
+        runtime.start_filesystem();
+        let watching = |runtime: &Runtime| {
+            runtime
+                .health_report()
+                .feature_states
+                .iter()
+                .any(|f| f.feature == Feature::LiveFilesystemWatching && f.enabled)
+        };
+        assert!(!watching(&runtime));
+        assert!(
+            runtime
+                .health_report()
+                .degradation_reasons
+                .contains(&FS_WATCH_WAITING.to_owned())
+        );
+
+        // The bind points the working directory at a worktree, as `bindMount` does.
+        std::os::unix::fs::symlink(&worktree, &repo).expect("bind");
+        runtime.attach_filesystem().await;
+        assert!(watching(&runtime));
+        assert!(runtime.health_report().degradation_reasons.is_empty());
+        assert_eq!(
+            change(&mut rx, &repo, "after-bind.txt").await.1,
+            Confidence::Observed
+        );
+        // Binding again changes nothing: one watch.
+        runtime.attach_filesystem().await;
+        assert!(watching(&runtime));
     }
 
     /// A file change names the one execution running; a refused exec changes nothing; while two
