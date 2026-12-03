@@ -153,6 +153,7 @@ async fn a_boot_secret_split_across_writes_never_reaches_the_spool_or_a_journal(
             secret_env: vec![],
             stdin: true,
             attach: false,
+            separate_stderr: false,
             timeout_millis: None,
             background: false,
             capture: None,

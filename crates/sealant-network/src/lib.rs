@@ -14,5 +14,5 @@ pub mod owner;
 pub mod proxy;
 pub mod runtime;
 
-pub use forward::{ForwardOwner, ForwardRuntime};
+pub use forward::{ForwardOwner, ForwardRuntime, OpenForward};
 pub use runtime::{NetworkConfig, NetworkRuntime};

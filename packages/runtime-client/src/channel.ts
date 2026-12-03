@@ -41,6 +41,12 @@ export interface ChannelFrame {
 }
 
 /**
+ * The fewest credits one data frame costs on a channel sealantd paces with credits: a frame of
+ * `n` bytes costs `max(n, CHANNEL_FRAME_COST)`.
+ */
+export const CHANNEL_FRAME_COST = 8 * 1024;
+
+/**
  * The most bytes a channel holds unread, by default: 64 MiB, room for a session's whole retained
  * journal (two segments of 16 MiB) replayed with nobody reading yet.
  */
@@ -95,10 +101,13 @@ export type ChannelClose =
  * channel fails with {@link ChannelOverflowError}. A forward connection also counts them against
  * its high-water mark and pauses its connection. `closed` resolves with the close cause.
  *
- * Flow control is the connection's, not credits: `write` returns `false` once the connection's
- * outbound buffer is full ({@link Channel.drained} says when to go on), and the daemon stops
- * reading a channel's source while the connection is not read. The daemon neither sends nor
- * honours window updates.
+ * Flow control is the connection's: `write` returns `false` once the connection's outbound buffer
+ * is full ({@link Channel.drained} says when to go on), and the daemon stops reading a channel's
+ * source while the connection is not read. On a channel sealantd paces with credits (an attached
+ * exec's stdin, `exec.attach-stdin-window.v1`), its first window update switches the channel to
+ * them: past the credits granted, `write` holds the bytes here and returns `false`, and they go
+ * out, and `drained()` resolves, as sealantd grants more. A writer that waits on `drained()`
+ * then never holds up the connection, however long the far end leaves its input unread.
  */
 export class Channel implements AsyncIterable<Uint8Array> {
   /** The daemon-assigned channel id this conduit is bound to. */
@@ -116,6 +125,15 @@ export class Channel implements AsyncIterable<Uint8Array> {
   #outboundClosed = false;
   /** sealantd takes no input on this channel ({@link ChannelOptions.writable}). */
   #readOnly: boolean;
+  /** Credits sealantd granted for this channel's input and not yet spent; `undefined` while it
+   * paces nothing here. */
+  #credits: number | undefined;
+  /** Bytes written past the credits, oldest first, waiting for more. */
+  #unsent: Uint8Array[] = [];
+  /** The `End` to send once {@link Channel.#unsent} is out, after `end()` came before it was. */
+  #endQueued: { end: StreamEnd | undefined } | undefined;
+  /** Writers waiting for {@link Channel.#unsent} to go out. */
+  #unsentWaiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
   /** Fully closed: both halves are done. Inbound iterator completes and `closed` resolves. */
   #closed = false;
   #close?: ChannelClose;
@@ -190,15 +208,69 @@ export class Channel implements AsyncIterable<Uint8Array> {
     this.#overflow = error;
     this.#dropQueued();
     this.#transport.overflowed?.(this.channelId);
-    if (!this.#outboundClosed) {
-      this.#outboundClosed = true;
-      try {
-        this.#transport.sendEnd(this.channelId);
-      } catch {
-        // The connection is going: nothing more will arrive anyway.
-      }
+    this.#dropUnsent(error);
+    try {
+      this.#closeOutbound();
+    } catch {
+      // The connection is going: nothing more will arrive anyway.
     }
     this.#finish({ kind: "error", error });
+  }
+
+  /** sealantd granted `credits` more for this channel's input: send what waits for them. The
+   * first grant switches the channel to credits. */
+  pushWindow(credits: bigint): void {
+    if (this.#closed) return;
+    this.#credits = (this.#credits ?? 0) + Number(credits);
+    this.#flushUnsent();
+  }
+
+  /** Send what the credits cover of the bytes held back, then a queued `End` once all are out.
+   * Returns whether everything went out and the connection took it without filling. */
+  #flushUnsent(): boolean {
+    let accepted = true;
+    while (this.#unsent.length > 0 && this.#credits !== undefined) {
+      const next = this.#unsent[0]!;
+      const cost = Math.max(next.byteLength, CHANNEL_FRAME_COST);
+      let part: Uint8Array;
+      if (this.#credits >= cost) {
+        part = next;
+        this.#unsent.shift();
+        this.#credits -= cost;
+      } else if (this.#credits >= CHANNEL_FRAME_COST) {
+        // The part that fits: at least the smallest cost, so it costs exactly its bytes.
+        part = next.subarray(0, this.#credits);
+        this.#unsent[0] = next.subarray(this.#credits);
+        this.#credits = 0;
+      } else {
+        break;
+      }
+      accepted = this.#transport.sendData(this.channelId, part) && accepted;
+    }
+    if (this.#unsent.length > 0) return false;
+    const queued = this.#endQueued;
+    this.#endQueued = undefined;
+    if (queued) this.#transport.sendEnd(this.channelId, queued.end);
+    for (const waiter of this.#unsentWaiters.splice(0)) waiter.resolve();
+    return accepted;
+  }
+
+  /** Drop the bytes held back for credits, failing whoever waits for them. */
+  #dropUnsent(error: Error): void {
+    this.#unsent = [];
+    for (const waiter of this.#unsentWaiters.splice(0)) waiter.reject(error);
+  }
+
+  /** Close the outbound half: send the `End` now, or the one `end()` queued behind held bytes. */
+  #closeOutbound(end?: StreamEnd): void {
+    if (!this.#outboundClosed) {
+      this.#outboundClosed = true;
+      this.#transport.sendEnd(this.channelId, end);
+    } else if (this.#endQueued) {
+      const queued = this.#endQueued;
+      this.#endQueued = undefined;
+      this.#transport.sendEnd(this.channelId, queued.end);
+    }
   }
 
   /** Route an inbound `StreamFrame::End`: drain queued bytes, then close the iterator. */
@@ -216,19 +288,26 @@ export class Channel implements AsyncIterable<Uint8Array> {
   /** Write bytes to the daemon as a `StreamFrame::Data` on this channel. Throws once the outbound
    * half has been closed (via `end()`/`destroy()`) or the channel is fully closed.
    *
-   * Returns `false` when the connection's outbound buffer is full, as Node's `write()` does: the
-   * bytes are queued, and a writer that respects backpressure awaits {@link Channel.drained}.
+   * Returns `false` when the connection's outbound buffer is full, as Node's `write()` does, or
+   * when the channel's credits run out: the bytes are queued, and a writer that respects
+   * backpressure awaits {@link Channel.drained}.
    * Throws on a channel that takes no input ({@link ChannelOptions.writable}). */
   write(data: Uint8Array): boolean {
     if (this.#readOnly) throw new Error(`channel ${this.channelId} takes no input`);
     if (this.#outboundClosed) throw new Error(`channel ${this.channelId} outbound is closed`);
-    return this.#transport.sendData(this.channelId, data);
+    if (this.#credits === undefined) return this.#transport.sendData(this.channelId, data);
+    if (data.byteLength > 0) this.#unsent.push(data);
+    return this.#flushUnsent();
   }
 
-  /** Resolves once the connection's outbound buffer has drained; at once if it is not full.
-   * Rejects once the connection can take no more writes: a write error, a close, or `end()`. */
+  /** Resolves once the bytes held for credits have gone out and the connection's outbound buffer
+   * has drained; at once if neither waits. Rejects once the channel or the connection can take
+   * no more writes: a write error, a close, or `end()`. */
   drained(): Promise<void> {
-    return this.#transport.drained();
+    if (this.#unsent.length === 0) return this.#transport.drained();
+    return new Promise<void>((resolve, reject) => {
+      this.#unsentWaiters.push({ resolve, reject });
+    }).then(() => this.#transport.drained());
   }
 
   /**
@@ -243,7 +322,9 @@ export class Channel implements AsyncIterable<Uint8Array> {
   end(end?: StreamEnd): void {
     if (this.#outboundClosed || this.#closed) return;
     this.#outboundClosed = true;
-    this.#transport.sendEnd(this.channelId, end);
+    // Bytes still waiting for credits go first.
+    if (this.#unsent.length > 0) this.#endQueued = { end };
+    else this.#transport.sendEnd(this.channelId, end);
   }
 
   /**
@@ -258,10 +339,8 @@ export class Channel implements AsyncIterable<Uint8Array> {
    */
   destroy(end?: StreamEnd): void {
     if (!this.#closed) {
-      if (!this.#outboundClosed) {
-        this.#outboundClosed = true;
-        this.#transport.sendEnd(this.channelId, end);
-      }
+      this.#dropUnsent(new Error(`channel ${this.channelId} was destroyed`));
+      this.#closeOutbound(end);
       this.#finish({ kind: "local" });
     }
     this.#dropQueued();
@@ -331,6 +410,8 @@ export class Channel implements AsyncIterable<Uint8Array> {
     this.#closed = true;
     // A full close implies the outbound half is closed too (block any late writes).
     this.#outboundClosed = true;
+    this.#endQueued = undefined;
+    this.#dropUnsent(new Error(`channel ${this.channelId} is closed`));
     this.#close = cause;
     for (const waiter of this.#waiters.splice(0)) {
       waiter({ value: undefined, done: true });

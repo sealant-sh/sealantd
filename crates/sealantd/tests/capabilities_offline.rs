@@ -32,7 +32,7 @@ async fn the_offline_report_is_the_booted_one() {
         format!(
             "{{\"schemaVersion\":{},\"daemonVersion\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\
              \"supports\":[\"dotfiles.user\",\"events.lagged.v1\",\"events.live-ack.v1\",\"events.spool-ack.v1\",\
-             \"events.spool-replay.v1\",\"exec.attach-stdin.v1\",\"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
+             \"events.spool-replay.v1\",\"exec.attach-stderr.v1\",\"exec.attach-stdin-window.v1\",\"exec.attach-stdin.v1\",\"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
              \"sftp.user\"]}}\n",
             sealant_protocol::SCHEMA_VERSION,
             env!("CARGO_PKG_VERSION"),
@@ -86,6 +86,8 @@ async fn the_offline_report_is_the_booted_one() {
         "events.live-ack.v1",
         "events.spool-ack.v1",
         "events.spool-replay.v1",
+        "exec.attach-stderr.v1",
+        "exec.attach-stdin-window.v1",
         "exec.attach-stdin.v1",
         "exec.user",
         "dotfiles.user",

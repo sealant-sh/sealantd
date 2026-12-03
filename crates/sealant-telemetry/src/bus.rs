@@ -17,8 +17,12 @@
 //!   backlog), and holds them the same way: acks wait until a claim has sent them. The spool's
 //!   disk limit still evicts the oldest, so a workspace no client ever reads cannot fill its
 //!   disk. Under queue pressure, low/normal events
-//!   are dropped with explicit `telemetry.dropped` accounting while critical events are delivered
-//!   inline so they are never silently lost.
+//!   are dropped with explicit `telemetry.dropped` accounting, while critical events are queued
+//!   past the bound so they are never lost.
+//!
+//! Every event takes its sequence and its place in delivery under one lock, so the bus broadcasts
+//! in sequence order: a client that stores what it reads in order, and acks the highest sequence
+//! it stored, never covers an event it was not sent yet.
 //!
 //! A subscriber that falls more than the channel's capacity behind misses events. A
 //! [`Subscription`] says so ([`EventDelivery::Lagged`]) and re-sends the critical events it missed,
@@ -187,8 +191,12 @@ impl Replay {
 
 #[derive(Debug)]
 struct Durable {
-    submit_tx: mpsc::Sender<EventEnvelope>,
-    rx_holder: Mutex<Option<mpsc::Receiver<EventEnvelope>>>,
+    /// The delivery queue. Unbounded so a critical event is never dropped or sent ahead of older
+    /// ones; [`Durable::depth`] holds the others to [`Durable::queue_capacity`].
+    submit_tx: mpsc::UnboundedSender<EventEnvelope>,
+    rx_holder: Mutex<Option<mpsc::UnboundedReceiver<EventEnvelope>>>,
+    /// Events queued and not yet taken by the delivery task.
+    depth: AtomicU64,
     spool: Arc<Mutex<Spool>>,
     /// One past the highest sequence delivered: broadcast to a sink, or sent by a claim. 0 when
     /// none was.
@@ -240,6 +248,9 @@ pub struct EventBus {
     retained: Arc<Mutex<Retained>>,
     /// Sinks connected now ([`EventBus::sink`]).
     sinks: Arc<AtomicUsize>,
+    /// Held while an event takes its sequence and its place in delivery
+    /// ([`EventBus::submit`]).
+    order: Mutex<()>,
 }
 
 impl EventBus {
@@ -263,6 +274,7 @@ impl EventBus {
             sender,
             retained: Arc::default(),
             sinks: Arc::default(),
+            order: Mutex::new(()),
         }
     }
 
@@ -279,7 +291,7 @@ impl EventBus {
     ) -> Self {
         let capacity = capacity.max(1);
         let (sender, _initial_rx) = broadcast::channel(capacity);
-        let (submit_tx, submit_rx) = mpsc::channel(capacity);
+        let (submit_tx, submit_rx) = mpsc::unbounded_channel();
         Self {
             runtime_id,
             clock,
@@ -290,6 +302,7 @@ impl EventBus {
             delivery: Delivery::Durable(Box::new(Durable {
                 submit_tx,
                 rx_holder: Mutex::new(Some(submit_rx)),
+                depth: AtomicU64::new(0),
                 spool: Arc::new(Mutex::new(spool)),
                 delivered_end: AtomicU64::new(0),
                 flush_interval,
@@ -306,6 +319,7 @@ impl EventBus {
             sender,
             retained: Arc::default(),
             sinks: Arc::default(),
+            order: Mutex::new(()),
         }
     }
 
@@ -333,7 +347,7 @@ impl EventBus {
         tokio::spawn(async move { bus.run_delivery(rx).await });
     }
 
-    async fn run_delivery(self: Arc<Self>, mut rx: mpsc::Receiver<EventEnvelope>) {
+    async fn run_delivery(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<EventEnvelope>) {
         let Delivery::Durable(durable) = &self.delivery else {
             return;
         };
@@ -343,7 +357,10 @@ impl EventBus {
         loop {
             tokio::select! {
                 maybe = rx.recv() => match maybe {
-                    Some(env) => self.deliver_durable(durable, env),
+                    Some(env) => {
+                        durable.depth.fetch_sub(1, Ordering::Relaxed);
+                        self.deliver_durable(durable, env);
+                    }
                     None => break,
                 },
                 _ = flush.tick() => {
@@ -587,8 +604,10 @@ impl EventBus {
         delivered
     }
 
+    /// Report events dropped under queue pressure. It goes through the queue, in its sequence's
+    /// place, and past the bound: a report dropped for the pressure it reports would say nothing.
     fn emit_drop_report(&self, count: u64) {
-        let envelope = self.build_envelope(
+        self.submit(
             &Correlation::new(),
             CaptureMethod::Internal,
             Confidence::Observed,
@@ -597,8 +616,8 @@ impl EventBus {
                 count,
                 priority: EventPriority::Normal,
             }),
+            true,
         );
-        self.broadcast(envelope);
     }
 
     fn build_envelope(
@@ -697,30 +716,51 @@ impl EventBus {
         confidence: Confidence,
         payload: EventPayload,
     ) -> EventId {
+        self.emitted.fetch_add(1, Ordering::Relaxed);
+        self.submit(correlation, capture_method, confidence, payload, false)
+    }
+
+    /// Mint the event and hand it to delivery, both under [`EventBus::order`], so events are
+    /// delivered in the order of their sequences. Past the durable queue's bound a low or normal
+    /// event is dropped (and counted); a critical one, or one `always` admits, is queued anyway,
+    /// behind every older event, never ahead of them.
+    fn submit(
+        &self,
+        correlation: &Correlation,
+        capture_method: CaptureMethod,
+        confidence: Confidence,
+        payload: EventPayload,
+        always: bool,
+    ) -> EventId {
+        let _order = lock(&self.order);
         let envelope = self.build_envelope(correlation, capture_method, confidence, payload);
         let event_id = envelope.event_id.clone();
-        self.emitted.fetch_add(1, Ordering::Relaxed);
         match &self.delivery {
             Delivery::Direct => {
                 self.broadcast(envelope);
             }
-            Delivery::Durable(durable) => match durable.submit_tx.try_send(envelope) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(env)) => match env.priority() {
+            Delivery::Durable(durable) => {
+                let priority = envelope.priority();
+                let full = durable.depth.load(Ordering::Relaxed) >= durable.queue_capacity;
+                match priority {
+                    _ if !full || always => {}
                     EventPriority::Critical => {
-                        // Never drop a critical event: spool + broadcast it inline.
-                        self.deliver_durable(durable, env);
                         self.drops.spilled_critical.fetch_add(1, Ordering::Relaxed);
                     }
                     EventPriority::Normal => {
                         self.drops.normal.fetch_add(1, Ordering::Relaxed);
+                        return event_id;
                     }
                     EventPriority::Low => {
                         self.drops.low.fetch_add(1, Ordering::Relaxed);
+                        return event_id;
                     }
-                },
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-            },
+                }
+                durable.depth.fetch_add(1, Ordering::Relaxed);
+                if durable.submit_tx.send(envelope).is_err() {
+                    durable.depth.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
         }
         event_id
     }
@@ -826,9 +866,7 @@ impl EventBus {
     pub fn queue_depth(&self) -> u64 {
         match &self.delivery {
             Delivery::Direct => 0,
-            Delivery::Durable(d) => d
-                .queue_capacity
-                .saturating_sub(d.submit_tx.capacity() as u64),
+            Delivery::Durable(d) => d.depth.load(Ordering::Relaxed),
         }
     }
 
@@ -1771,5 +1809,66 @@ mod tests {
             bus.dropped() > 0,
             "low-priority events should be dropped under pressure"
         );
+    }
+
+    /// A critical event published while the queue is full waits behind the events queued before
+    /// it. Sent ahead of them, a live sink that stored and acked it would have let the spool
+    /// delete the older ones before they were ever sent.
+    #[tokio::test]
+    async fn a_critical_event_past_a_full_queue_goes_out_behind_the_older_ones() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let rt = new_runtime_id();
+        let bus = Arc::new(EventBus::durable(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            2,
+            tiny_spool(dir.path().into()),
+            Duration::from_millis(5),
+        ));
+        let mut client = bus.subscription();
+        let live = bus.live_sink().expect("a durable bus");
+        // No delivery task yet: two output chunks fill the queue.
+        for _ in 0..2 {
+            bus.publish_metadata(
+                &Correlation::new(),
+                CaptureMethod::Pipe,
+                StreamKind::Stdout,
+                StreamOffset::ZERO,
+                1,
+            );
+        }
+        let exit = publish(&bus, exited());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), next(&mut client))
+                .await
+                .is_err(),
+            "nothing goes out ahead of the queue"
+        );
+        // A client acks the highest sequence it stored: the exit's, had it been sent first.
+        live.ack(2, false);
+
+        bus.start_delivery().await;
+        // The broadcast ring holds two, so the oldest may lap: what arrives is still in order.
+        let mut sequences = Vec::new();
+        while sequences.last() != Some(&2) {
+            if let EventDelivery::Event(env) = next(&mut client).await {
+                sequences.push(env.sequence.get());
+                if env.sequence.get() == 2 {
+                    assert_eq!(env.event_id, exit);
+                }
+            }
+        }
+        assert!(
+            sequences.windows(2).all(|w| w[0] < w[1]),
+            "delivered in sequence order: {sequences:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            segments(dir.path()),
+            3,
+            "an ack before the send covers nothing"
+        );
+        assert_eq!(bus.dropped(), 0, "a critical event is never dropped");
     }
 }

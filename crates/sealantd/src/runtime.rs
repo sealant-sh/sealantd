@@ -40,6 +40,16 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// - `exec.attach-stdin.v1`: an attached `exec` with `stdin` takes its input from its channel:
 ///   each data frame the client writes on it goes to the process's stdin, in order, and the
 ///   client's `End` closes it. A daemon without it drops what is written on the channel.
+/// - `exec.attach-stdin-window.v1`: that channel's input is paced by credits. The daemon grants
+///   [`STDIN_WINDOW`] with a window update on the channel before the exec's answer, and grants
+///   each frame's credits back once the process has read it; a data frame of `n` bytes costs
+///   `max(n, STDIN_FRAME_COST)`. A client that stays within its credits never holds the
+///   connection's reader, however long the process leaves its input unread, and the process is
+///   never closed for it. One that ignores them meets the stall rule
+///   ([`sealant_control::INBOUND_STALL`]).
+/// - `exec.attach-stderr.v1`: an attached `exec` with `separateStderr` streams stderr on a
+///   read-only channel of its own (`stderrChannelId`), which ends before the output channel's
+///   `End` with the exit. A daemon without it mixes stderr into the output channel.
 /// - `exec.user`: `exec` and `openSession` take a `user` ([`sealant_process::identity`]).
 /// - `forward.owner`: `openForward` takes `ownerSessionId` and opens only once that session's
 ///   processes, and no other, hold the connection's far end ([`sealant_network::owner`]),
@@ -81,6 +91,8 @@ pub const SUPPORTS: &[&str] = &[
     "events.live-ack.v1",
     "events.spool-ack.v1",
     "events.spool-replay.v1",
+    "exec.attach-stderr.v1",
+    "exec.attach-stdin-window.v1",
     "exec.attach-stdin.v1",
     "exec.user",
     "forward.owner",
@@ -237,8 +249,22 @@ fn build_bus(
 /// How long an exec or session still counts as running after it ends, for filesystem attribution.
 const EXECUTION_HOLD_LINGER: Duration = Duration::from_millis(250);
 
-/// Frames an attached exec's stdin feeder holds before the control server waits for it.
-const STDIN_FEED_FRAMES: usize = 64;
+/// The credits a client may spend on an attached exec's stdin before the process has read any
+/// of it (`exec.attach-stdin-window.v1`).
+pub const STDIN_WINDOW: u64 = 1 << 20;
+
+/// The fewest credits one data frame on an attached exec's stdin costs, so a client within its
+/// credits never sends more frames than the feeder holds, and one that ignores them fills it
+/// with few frames.
+pub const STDIN_FRAME_COST: u64 = 8 * 1024;
+
+/// The credits one stdin data frame of `len` bytes costs.
+fn stdin_frame_cost(len: usize) -> u64 {
+    (len as u64).max(STDIN_FRAME_COST)
+}
+
+/// Frames an attached exec's stdin feeder holds: a full window's worth, and its `End`.
+const STDIN_FEED_FRAMES: usize = (STDIN_WINDOW / STDIN_FRAME_COST) as usize + 1;
 
 #[derive(Debug)]
 pub struct Runtime {
@@ -1802,6 +1828,12 @@ impl Runtime {
                 CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events }),
             )
         };
+        // Live events wait until the replay is sent: taken before the claim's boundary (the
+        // sink below), so none broadcast after it can overtake an older one replayed.
+        let _live_wait = tokio::select! {
+            held = conn.hold_live_events() => held,
+            () = conn.closed.cancelled() => return replayed(0),
+        };
         if !(live_ack && self.hold_live_sink(conn).await) {
             // A connection that asks for the spool takes its events from now on: what is
             // broadcast while it is connected counts as delivered. One that only watches never
@@ -2035,17 +2067,28 @@ impl Runtime {
 
     /// The inbound sink of an attached exec's channel: each `Data` frame is written to the
     /// process's stdin in order, and an `End` closes it. The feeder stops once the process is gone
-    /// or a write fails; a process that stops reading holds its queue, and the control server
-    /// closes the channel when that lasts ([`sealant_control::INBOUND_STALL`]).
+    /// or a write fails.
+    ///
+    /// The input is paced by credits (`exec.attach-stdin-window.v1`): the client starts with
+    /// [`STDIN_WINDOW`], and each frame's credits go back to it, in a window update on `out_tx`,
+    /// once the process has read the frame. The feeder holds a whole window, so a client within
+    /// its credits never finds it full: a process that leaves its input unread for as long as it
+    /// likes (`sleep 60; cat`) only stops the client sending, never the connection's reader. A
+    /// client that ignores credits fills it, and the control server closes the channel when that
+    /// lasts ([`sealant_control::INBOUND_STALL`]).
     fn stdin_feeder(
         &self,
         process_id: sealant_protocol::ProcessId,
         channel_id: ChannelId,
+        out_tx: tokio::sync::mpsc::Sender<ServerMessage>,
     ) -> tokio::sync::mpsc::Sender<sealant_protocol::StreamPayload> {
         let (inbound, mut frames) =
             tokio::sync::mpsc::channel::<sealant_protocol::StreamPayload>(STDIN_FEED_FRAMES);
         let processes = self.processes.clone();
         tokio::spawn(async move {
+            // Credits the process has used up and the client was not yet given back. Given
+            // back in batches, or once nothing more is queued, so a burst costs few updates.
+            let mut owed = 0;
             while let Some(payload) = frames.recv().await {
                 match payload {
                     sealant_protocol::StreamPayload::Data { data } => {
@@ -2058,6 +2101,18 @@ impl Runtime {
                                 "stopped feeding an attached exec's stdin"
                             );
                             break;
+                        }
+                        owed += stdin_frame_cost(data.len());
+                        if owed >= STDIN_WINDOW / 4 || frames.is_empty() {
+                            let grant = sealant_protocol::StreamFrame::window_update(
+                                channel_id.clone(),
+                                0,
+                                owed,
+                            );
+                            if out_tx.send(ServerMessage::Stream(grant)).await.is_err() {
+                                break;
+                            }
+                            owed = 0;
                         }
                     }
                     sealant_protocol::StreamPayload::End(_) => {
@@ -2107,13 +2162,18 @@ impl Runtime {
             Command::Exec(args) => {
                 let execution_id = args.execution_id.clone();
                 let channel_id = self.idgen.channel_id();
+                let stderr_channel_id = args.separate_stderr.then(|| self.idgen.channel_id());
                 let session = self.session_mark(&args);
                 let stdin = args.stdin;
+                let mut sink = AttachSink::new(channel_id.clone(), conn.out_tx.clone());
+                if let Some(stderr) = &stderr_channel_id {
+                    sink = sink.with_stderr(stderr.clone());
+                }
                 match self.processes.exec_tracked(
                     args,
                     Some(rid.clone()),
                     session,
-                    Some(AttachSink::new(channel_id.clone(), conn.out_tx.clone())),
+                    Some(sink),
                     self.track_execution(execution_id),
                 ) {
                     Ok(accepted) => {
@@ -2130,11 +2190,21 @@ impl Runtime {
                         )
                         .await;
                         // With `stdin`, what the client writes on the channel is the process's
-                        // input, and its End closes it.
+                        // input, and its End closes it. Its first credits go out before the
+                        // answer, so a client has them when it learns the channel.
                         if stdin {
-                            let inbound =
-                                self.stdin_feeder(accepted.process_id.clone(), channel_id.clone());
+                            let inbound = self.stdin_feeder(
+                                accepted.process_id.clone(),
+                                channel_id.clone(),
+                                conn.out_tx.clone(),
+                            );
                             conn.register_channel(channel_id.clone(), inbound).await;
+                            let window = sealant_protocol::StreamFrame::window_update(
+                                channel_id.clone(),
+                                0,
+                                STDIN_WINDOW,
+                            );
+                            let _ = conn.out_tx.send(ServerMessage::Stream(window)).await;
                         }
                         ControlResponse::ok_with(
                             rid,
@@ -2143,6 +2213,7 @@ impl Runtime {
                                 pid: accepted.pid,
                                 pgid: accepted.pgid,
                                 channel_id,
+                                stderr_channel_id,
                             }),
                         )
                     }
@@ -2255,8 +2326,9 @@ impl Runtime {
                     )),
                 };
                 match opened {
-                    Ok(inbound) => {
-                        conn.register_channel(channel_id.clone(), inbound).await;
+                    Ok(opened) => {
+                        conn.register_channel(channel_id.clone(), opened.inbound)
+                            .await;
                         // Eager closer: on connection drop, abort BOTH pumps and reap the
                         // ForwardRuntime map entry. Without this an idle upstream's socket→gateway
                         // pump blocks on read() forever (it never calls out_tx.send, so never sees
@@ -2268,6 +2340,15 @@ impl Runtime {
                             Box::new(move || forwards.close(&close_channel)),
                         )
                         .await;
+                        // A forward ends by itself once its target's side ends, and the client,
+                        // for which its `End` is the channel's close, sends nothing more: forget
+                        // its sink (which lets its write side finish) and closer then. Registered
+                        // first, so this never runs before them.
+                        let (owner, ended_channel) = (conn.clone(), channel_id.clone());
+                        tokio::spawn(async move {
+                            let _ = opened.ended.await;
+                            owner.deregister_channel(&ended_channel).await;
+                        });
                         ControlResponse::ok_with(
                             rid,
                             CommandResult::ForwardOpened(ForwardOpened {
@@ -2461,6 +2542,7 @@ mod tests {
             secret_env: vec![],
             stdin: false,
             attach: false,
+            separate_stderr: false,
             timeout_millis: None,
             background: false,
             capture: None,

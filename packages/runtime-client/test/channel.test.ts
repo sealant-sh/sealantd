@@ -6,10 +6,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Duplex } from "node:stream";
 import { Buffer } from "node:buffer";
+import { setImmediate as tick } from "node:timers/promises";
 
 import { fromBinary } from "@bufbuild/protobuf";
 
-import { SealantClient } from "@sealant/runtime-client";
+import { CHANNEL_FRAME_COST, SealantClient } from "@sealant/runtime-client";
 import {
   create,
   encodeServer,
@@ -167,7 +168,7 @@ test("channel.write muxes an outbound ClientMessage::Stream data frame", async (
   client.close();
 });
 
-test("an inbound WindowUpdate, as an older daemon may send, changes nothing on the channel", async () => {
+test("an inbound WindowUpdate leaves what the channel receives as it was", async () => {
   const conn = new MockConn();
   const client = SealantClient.fromStream(conn);
   const a = client.openChannel("chan-A");
@@ -334,5 +335,77 @@ test("destroy() after end() does not send a second End and closes as local", asy
   const cause = await a.closed;
   assert.equal(cause.kind, "local");
 
+  client.close();
+});
+
+/** What the client sent on its channels, in order: each data frame's length, or "end". */
+function sent(conn: MockConn): Array<number | "end"> {
+  let rest = Buffer.concat(conn.written);
+  const frames: Array<number | "end"> = [];
+  while (rest.length >= 4) {
+    const len = rest.readUInt32BE(0);
+    const msg = fromBinary(ClientMessageSchema, rest.subarray(4, 4 + len));
+    rest = rest.subarray(4 + len);
+    if (msg.message.case !== "stream") continue;
+    const payload = msg.message.value.payload;
+    if (payload.case === "data") frames.push(payload.value.byteLength);
+    else if (payload.case === "end") frames.push("end");
+  }
+  return frames;
+}
+
+test("past sealantd's credits, writes wait here and go out as it grants more, the End last", async () => {
+  assert.equal(CHANNEL_FRAME_COST, 8192);
+  const conn = new MockConn();
+  const client = SealantClient.fromStream(conn);
+  const a = client.openChannel("chan-A");
+  conn.inject(windowFrame("chan-A", 28000n));
+  await tick();
+
+  assert.equal(a.write(new Uint8Array(16000)), true);
+  // 12000 credits left: the part that fits goes, the rest waits.
+  assert.equal(a.write(new Uint8Array(16000)), false);
+  a.end();
+  let drained = false;
+  void a.drained().then(() => {
+    drained = true;
+  });
+  await tick();
+  assert.deepEqual(sent(conn), [16000, 12000]);
+  assert.equal(drained, false);
+
+  // A frame costs at least CHANNEL_FRAME_COST: 4000 credits send nothing yet.
+  conn.inject(windowFrame("chan-A", 4000n));
+  await tick();
+  assert.deepEqual(sent(conn), [16000, 12000]);
+
+  conn.inject(windowFrame("chan-A", 8000n));
+  await tick();
+  assert.deepEqual(sent(conn), [16000, 12000, 4000, "end"]);
+  assert.equal(drained, true);
+  client.close();
+});
+
+test("a channel sealantd never grants credits to sends every write at once", async () => {
+  const conn = new MockConn();
+  const client = SealantClient.fromStream(conn);
+  const a = client.openChannel("chan-A");
+  assert.equal(a.write(new Uint8Array(5 << 20)), true);
+  a.end();
+  assert.deepEqual(sent(conn), [5 << 20, "end"]);
+  client.close();
+});
+
+test("destroying a channel drops what waits for credits and fails whoever waits on it", async () => {
+  const conn = new MockConn();
+  const client = SealantClient.fromStream(conn);
+  const a = client.openChannel("chan-A");
+  conn.inject(windowFrame("chan-A", 8192n));
+  await tick();
+  assert.equal(a.write(new Uint8Array(32768)), false);
+  const waiting = a.drained();
+  a.destroy();
+  await assert.rejects(waiting);
+  assert.deepEqual(sent(conn), [8192, "end"]);
   client.close();
 });

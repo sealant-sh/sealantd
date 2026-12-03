@@ -128,6 +128,7 @@ async fn a_secret_env_reaches_its_process_and_no_record_holds_its_value() {
             secret_env: secret_env(),
             stdin: true,
             attach: false,
+            separate_stderr: false,
             timeout_millis: None,
             background: false,
             capture: None,
