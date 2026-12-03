@@ -1,5 +1,6 @@
 // A real daemon paces each output channel by its reader when the channel is opened with an output
-// window (`channel.output-window.v1`), and a muted connection (`events.mute.v1`) carries no events.
+// window (`channel.output-window.v1`), a paced session (`session.pace-output.v1`) holds its
+// terminal to its reader, and a muted connection (`events.mute.v1`) carries no events.
 
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rmSync } from "node:fs";
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { ChildProcess } from "node:child_process";
@@ -16,8 +18,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   CHANNEL_OUTPUT_WINDOW_CAPABILITY,
   EVENTS_MUTE_CAPABILITY,
+  SESSION_PACE_OUTPUT_CAPABILITY,
   SealantClient,
+  SessionState,
   type Channel,
+  type SessionSummary,
 } from "@sealant/runtime-client";
 import { FrameDecoder } from "@sealant/runtime-protocol";
 
@@ -193,6 +198,70 @@ describe("80 MiB reach a slow reader whole, paced by its window", { concurrency:
     }),
   );
 });
+
+async function sessionSummary(client: SealantClient, sessionId: string): Promise<SessionSummary> {
+  const summary = (await client.listSessions()).sessions.find((s) => s.sessionId === sessionId);
+  assert.ok(summary, `session ${sessionId} is listed`);
+  return summary;
+}
+
+test(
+  "a paced session holds its terminal to a reader that pauses, past the journal's 32 MiB",
+  { timeout: 300000 },
+  () =>
+    withPacedDaemon(async (client) => {
+      assert.ok((await client.getCapabilities()).supports.includes(SESSION_PACE_OUTPUT_CAPABILITY));
+      // As an SSH terminal: `ssh -t host cmd` writing 40 MiB at once to a client that attaches
+      // late and then stops reading for a while.
+      const total = 40 * 1024 * 1024;
+      const session = await client.openSession({
+        shell: "/bin/sh",
+        args: ["-c", `stty raw -echo; ${pattern(total)}`],
+        cols: 80,
+        rows: 24,
+        paceOutput: true,
+      });
+      await delay(2000);
+      const attached = await client.attachSession(session.sessionId, { fromSequence: 0 });
+      const hash = createHash("sha256");
+      let bytes = 0;
+      let paused = false;
+      let sinceRest = 0;
+      for await (const chunk of attached.channel) {
+        hash.update(chunk);
+        bytes += chunk.byteLength;
+        sinceRest += chunk.byteLength;
+        if (!paused && bytes >= 1024 * 1024) {
+          paused = true;
+          // Stop reading until the command could have finished unpaced, at most 10 s.
+          const until = performance.now() + 10000;
+          let summary = await sessionSummary(client, session.sessionId);
+          while (summary.state === SessionState.RUNNING && performance.now() < until) {
+            await delay(250);
+            summary = await sessionSummary(client, session.sessionId);
+          }
+          // The command waits in its writes, and the journal never dropped what this reader has
+          // still to read.
+          assert.equal(summary.state, SessionState.RUNNING, "the command waits for its reader");
+          assert.equal(summary.firstJournalSequence, 0n, "the journal kept everything unread");
+        } else if (sinceRest >= 256 * 1024) {
+          sinceRest = 0;
+          await delay(5);
+        }
+      }
+      const expected = createHash("sha256");
+      const block = Buffer.alloc(1024 * 1024);
+      for (let i = 0; i < block.length; i++) block[i] = PATTERN[i % PATTERN.length]!;
+      for (let sent = 0; sent < total; sent += block.length) expected.update(block);
+      assert.equal(bytes, total, "every byte arrives");
+      assert.equal(hash.digest("hex"), expected.digest("hex"), "in order, as written");
+      const ended = await attached.channel.closed;
+      assert.ok(
+        ended.kind === "remote" && ended.end.exitCode === 0 && ended.end.error === undefined,
+        JSON.stringify(ended),
+      );
+    }),
+);
 
 /** Count the events that arrive on `socket` from the moment this is called. */
 function countEvents(socket: net.Socket): { count: () => number } {

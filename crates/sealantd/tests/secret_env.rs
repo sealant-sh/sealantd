@@ -66,6 +66,7 @@ fn script(stderr: &str) -> String {
 
 fn session(mode: SessionMode, script: String) -> Command {
     Command::OpenSession(OpenSessionArgs {
+        pace_output: false,
         user: None,
         execution_id: None,
         shell: Some("/bin/sh".to_owned()),

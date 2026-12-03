@@ -282,6 +282,7 @@ async fn in_process_session_open_write_resize_close() {
         ControlRequest::new(
             RequestId::new("s1"),
             Command::OpenSession(sealant_protocol::OpenSessionArgs {
+                pace_output: false,
                 user: None,
                 execution_id: None,
                 shell: None,
@@ -398,6 +399,7 @@ async fn open_session(
         ControlRequest::new(
             RequestId::new(rid),
             Command::OpenSession(OpenSessionArgs {
+                pace_output: false,
                 user: None,
                 execution_id: None,
                 shell: Some("/bin/sh".to_owned()),

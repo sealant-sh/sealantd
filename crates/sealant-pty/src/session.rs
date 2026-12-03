@@ -88,9 +88,124 @@ pub struct SessionEntry {
     input: tokio::sync::Mutex<Option<StreamRecorder>>,
     cols: AtomicU16,
     rows: AtomicU16,
+    /// Holds capture to the slowest attachment, for a session opened with `pace_output`.
+    pace: Option<OutputPace>,
+}
+
+/// The most journal bytes a paced session reads ahead of its slowest attachment. With the
+/// default 16 MiB segments, rotation stays far from the attachment.
+const PACE_HEADROOM_MAX: u64 = 4 * 1024 * 1024;
+
+/// How a paced session (`OpenSessionArgs::pace_output`) holds its capture to its attachments:
+/// capture reads the terminal only while the slowest one is less than `headroom` journal bytes
+/// behind, so the leader waits in its writes, as under sshd, and rotation never passes that
+/// attachment.
+#[derive(Debug)]
+struct OutputPace {
+    /// A quarter of a journal segment, at most [`PACE_HEADROOM_MAX`]. Retention is at least the
+    /// rest of a segment, so the attachment stays retained.
+    headroom: u64,
+    state: watch::Sender<PaceState>,
+}
+
+#[derive(Debug, Default)]
+struct PaceState {
+    /// Each attachment's next unsent sequence, by its number.
+    readers: HashMap<u64, u64>,
+    /// The next attachment's number.
+    next_reader: u64,
+    /// Whether anything has attached: until then, the hold is at sequence 0, so what the leader
+    /// writes first waits for its reader.
+    attached: bool,
+    /// The session was closed or its leader exited: capture no longer waits.
+    released: bool,
+}
+
+impl PaceState {
+    /// The sequence capture is held to, or `None` while it reads freely: released, or every
+    /// attachment has gone.
+    fn floor(&self) -> Option<u64> {
+        if self.released {
+            return None;
+        }
+        self.readers
+            .values()
+            .min()
+            .copied()
+            .or((!self.attached).then_some(0))
+    }
 }
 
 impl SessionEntry {
+    /// Let capture read freely from now on, for good.
+    fn release_pace(&self) {
+        if let Some(pace) = &self.pace {
+            pace.state
+                .send_if_modified(|state| !std::mem::replace(&mut state.released, true));
+        }
+    }
+
+    /// Hold capture to a new attachment starting at `cursor`, returning its number.
+    fn join_pace(&self, cursor: u64) -> Option<u64> {
+        let pace = self.pace.as_ref()?;
+        let mut reader = 0;
+        pace.state.send_modify(|state| {
+            reader = state.next_reader;
+            state.next_reader += 1;
+            state.attached = true;
+            state.readers.insert(reader, cursor);
+        });
+        Some(reader)
+    }
+
+    /// Record that attachment `reader` has sent everything before `cursor`.
+    fn advance_pace(&self, reader: Option<u64>, cursor: u64) {
+        if let (Some(reader), Some(pace)) = (reader, &self.pace) {
+            pace.state.send_if_modified(|state| {
+                state
+                    .readers
+                    .get_mut(&reader)
+                    .is_some_and(|at| std::mem::replace(at, cursor) != cursor)
+            });
+        }
+    }
+
+    /// Stop holding capture to attachment `reader`.
+    fn leave_pace(&self, reader: Option<u64>) {
+        if let (Some(reader), Some(pace)) = (reader, &self.pace) {
+            pace.state
+                .send_if_modified(|state| state.readers.remove(&reader).is_some());
+        }
+    }
+
+    /// How many bytes capture may read now. Waits while a paced session's slowest attachment is
+    /// the headroom behind; an unpaced or released session never waits.
+    async fn capture_allowance(&self) -> usize {
+        let Some(pace) = &self.pace else {
+            return usize::MAX;
+        };
+        let mut changes = pace.state.subscribe();
+        loop {
+            let Some(floor) = changes.borrow_and_update().floor() else {
+                return usize::MAX;
+            };
+            let ahead = self
+                .journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bytes_since(floor);
+            // `None`: that attachment was passed before it joined, and ends on its next read.
+            let Some(ahead) = ahead else {
+                return usize::MAX;
+            };
+            if let Some(room) = pace.headroom.checked_sub(ahead).filter(|room| *room > 0) {
+                return usize::try_from(room).unwrap_or(usize::MAX);
+            }
+            if changes.changed().await.is_err() {
+                return usize::MAX;
+            }
+        }
+    }
     /// Lifecycle state plus exit codes, when exited.
     #[must_use]
     pub fn exit_status(&self) -> Option<(Option<i32>, Option<i32>)> {
@@ -348,6 +463,11 @@ impl SessionRuntime {
                 ),
             ));
         }
+        if args.pace_output && args.mode == SessionMode::Pipe {
+            return Err(ControlError::invalid_argument(
+                "paceOutput applies to a PTY session, not a pipe session".to_owned(),
+            ));
+        }
         let secret_env = SecretEnv::parse(std::mem::take(&mut args.secret_env), &args.env)?;
         let shell = args
             .shell
@@ -526,6 +646,10 @@ impl SessionRuntime {
             ))
         })?;
         drop(journal_span);
+        let pace = args.pace_output.then(|| OutputPace {
+            headroom: (journal.segment_limit() / 4).min(PACE_HEADROOM_MAX),
+            state: watch::Sender::new(PaceState::default()),
+        });
 
         // A PTY echoes a multi-line secret with CRLF line ends, and a terminal sends one typed or
         // pasted with CR. Output, pipe stderr and input each mask through their own state, with
@@ -571,6 +695,7 @@ impl SessionRuntime {
             ))),
             cols: AtomicU16::new(args.cols),
             rows: AtomicU16::new(args.rows),
+            pace,
         });
         self.registry.insert(entry.clone());
         self.status.inc_sessions();
@@ -593,7 +718,8 @@ impl SessionRuntime {
 
         // Capture the leader's output until it closes or the leader exits. This is the SINGLE
         // output reader per session: it records every chunk before waking the independent journal
-        // subscribers. A slow subscriber never holds up this reader. PTY: the master. Pipe:
+        // subscribers. A slow subscriber never holds up this reader, unless the session was
+        // opened with `pace_output`, which holds it to the slowest one. PTY: the master. Pipe:
         // stdout — stderr gets its own telemetry-only reader so diagnostics never interleave.
         let fanout = Fanout {
             bus: self.bus.clone(),
@@ -732,7 +858,9 @@ impl SessionRuntime {
     /// subscription, never the PTY reader or another attachment. A subscriber that falls behind
     /// the retained journal ends with an error instead of silently dropping output. With a
     /// `window` (`channel.output-window.v1`), the subscription also waits for its client's
-    /// credits before each frame; the PTY and the journal never do.
+    /// credits before each frame; the PTY and the journal never do, unless the session was opened
+    /// with `pace_output`: then capture stops reading the PTY while the slowest subscription is
+    /// [`OutputPace::headroom`] behind, so none falls past the journal.
     ///
     /// Returns where the subscription starts in the journal, and what the journal held then.
     ///
@@ -768,13 +896,21 @@ impl SessionRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(channel_id.clone(), cancel);
+        let reader = entry.join_pace(cursor);
         tokio::spawn(async move {
+            let subscription = Subscription {
+                channel_id: &channel_id,
+                out_tx: &out_tx,
+                window: window.as_deref(),
+                reader,
+            };
             tokio::select! {
                 biased;
                 _ = &mut cancelled => {}
                 _ = out_tx.closed() => {}
-                () = follow_journal(&entry, &channel_id, &out_tx, window.as_deref(), cursor, changed) => {}
+                () = follow_journal(&entry, subscription, cursor, changed) => {}
             }
+            entry.leave_pace(reader);
             drop(cancelled);
             let mut attached = entry.attached.lock().unwrap_or_else(|e| e.into_inner());
             // A reused channel id may already belong to a new subscription.
@@ -851,6 +987,8 @@ impl SessionRuntime {
     /// Returns a [`ControlError`] if the session is unknown.
     pub fn close(&self, session_id: &SessionId) -> Result<(), ControlError> {
         if let Some(entry) = self.registry.get_running(session_id) {
+            // A paced leader blocked in a write must reach the hangup, and capture its end.
+            entry.release_pace();
             signal_session(entry.pid, NixSignal::SIGHUP);
             // SIGHUP alone is not a reliable teardown: an interactive shell parked at its prompt
             // can absorb it without exiting (dash, for one, defers pending-signal processing
@@ -954,6 +1092,9 @@ impl SessionRuntime {
 
     /// Hang up and then kill all sessions on shutdown.
     pub async fn terminate_all(&self, grace: Duration) {
+        for entry in self.registry.entries() {
+            entry.release_pace();
+        }
         let pids = self.registry.pids();
         if pids.is_empty() {
             return;
@@ -1173,13 +1314,21 @@ async fn capture_output(master: Arc<AsyncFd<OwnedFd>>, chunk_size: usize, contex
             None => tokio::select! {
                 biased;
                 _ = &mut leader_exited_rx => {
+                    // The drain reads at most its budget more, well inside a default journal's
+                    // retention past the headroom.
+                    fanout.entry.release_pace();
                     post_exit = Some(PostExitDrain {
                         budget: POST_EXIT_DRAIN_BUDGET,
                         saw_quiet: false,
                     });
                     continue;
                 }
-                result = pty::read(&master, &mut buf) => result,
+                result = async {
+                    // A paced session reads only as far as its slowest attachment allows; the
+                    // leader exiting ends the wait.
+                    let allowed = fanout.entry.capture_allowance().await.min(buf.len());
+                    pty::read(&master, &mut buf[..allowed]).await
+                } => result,
             },
         };
         match read_result {
@@ -1305,15 +1454,29 @@ pub struct AttachCursor {
     pub next: u64,
 }
 
+/// Where one output subscription sends, and what paces it.
+struct Subscription<'a> {
+    channel_id: &'a ChannelId,
+    out_tx: &'a mpsc::Sender<ServerMessage>,
+    /// The client's credits, when it asked for them.
+    window: Option<&'a OutputWindow>,
+    /// Its number among a paced session's attachments, which hold capture to it.
+    reader: Option<u64>,
+}
+
 async fn follow_journal(
     entry: &SessionEntry,
-    channel_id: &ChannelId,
-    out_tx: &mpsc::Sender<ServerMessage>,
-    window: Option<&OutputWindow>,
+    subscription: Subscription<'_>,
     mut cursor: u64,
     mut changed: watch::Receiver<Option<String>>,
 ) {
     const REPLAY_BATCH_BYTES: u64 = 256 * 1024;
+    let Subscription {
+        channel_id,
+        out_tx,
+        window,
+        reader,
+    } = subscription;
     let error = loop {
         let failure = changed.borrow_and_update().clone();
         if failure.is_some() {
@@ -1349,7 +1512,8 @@ async fn follow_journal(
         }
         for chunk in chunks {
             // Only this subscription waits for its client's credits. A wait long enough for the
-            // journal to rotate past `cursor` ends it with the error above on its next read.
+            // journal to rotate past `cursor` ends it with the error above on its next read; in
+            // a paced session, capture waits with it instead.
             if let Some(window) = window
                 && window.spend(chunk.data.as_slice().len()).await.is_err()
             {
@@ -1361,6 +1525,7 @@ async fn follow_journal(
                 return;
             }
             cursor = chunk.sequence + 1;
+            entry.advance_pace(reader, cursor);
         }
     };
     let exit = entry.exit_status().unwrap_or((None, None));
@@ -1412,6 +1577,7 @@ mod tests {
 
     fn session_args(args: &[&str], cols: u16, rows: u16) -> OpenSessionArgs {
         OpenSessionArgs {
+            pace_output: false,
             user: None,
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -2482,6 +2648,248 @@ mod tests {
         assert!(end.error.expect("lag error").contains("fell behind"));
     }
 
+    /// What the paced tests' leader writes: four times what their journal keeps.
+    const PACED_TOTAL: usize = 512 * 1024;
+    /// The pattern it repeats from its first byte.
+    const PACED_PATTERN: &[u8] = b"0123456789abcdef";
+
+    /// A runtime whose journals keep two 64 KiB segments, so a paced session's headroom is
+    /// 16 KiB.
+    fn small_journal_runtime() -> SessionRuntime {
+        let mut rt = runtime();
+        Arc::make_mut(&mut rt.config).session_journal_segment_bytes = 64 * 1024;
+        rt
+    }
+
+    /// A leader that, once `before` has run, writes [`PACED_TOTAL`] bytes of the pattern through a
+    /// raw terminal, so they arrive as written, and exits 0.
+    fn pattern_writer(before: &str, pace_output: bool) -> OpenSessionArgs {
+        let script = format!(
+            "stty raw -echo; {before} yes 0123456789abcdef | tr -d '\\n' | head -c {PACED_TOTAL}"
+        );
+        OpenSessionArgs {
+            pace_output,
+            ..session_args(&["-c", &script], 80, 24)
+        }
+    }
+
+    fn expected_pattern() -> Vec<u8> {
+        PACED_PATTERN
+            .iter()
+            .copied()
+            .cycle()
+            .take(PACED_TOTAL)
+            .collect()
+    }
+
+    /// Read an attachment to its end as a slow SSH client does: grant each frame's credits back
+    /// once read, resting 5 ms after every 32 KiB.
+    async fn read_slowly(
+        rx: &mut mpsc::Receiver<ServerMessage>,
+        window: &OutputWindow,
+    ) -> (Vec<u8>, StreamEnd) {
+        let mut out = Vec::new();
+        let mut since_rest = 0;
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .expect("a frame within 30 s")
+                .expect("the attachment ends with End");
+            let ServerMessage::Stream(frame) = message else {
+                continue;
+            };
+            match frame.payload {
+                sealant_protocol::StreamPayload::Data { data } => {
+                    out.extend_from_slice(data.as_slice());
+                    since_rest += data.as_slice().len();
+                    if since_rest >= 32 * 1024 {
+                        since_rest = 0;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    window.grant(data.as_slice().len() as u64);
+                }
+                sealant_protocol::StreamPayload::End(end) => return (out, end),
+                sealant_protocol::StreamPayload::WindowUpdate { .. } => {}
+            }
+        }
+    }
+
+    /// Attach from the journal's start with a 32 KiB window before the writer starts, read nothing
+    /// until it has run 300 ms, then read slowly to the end.
+    async fn slow_reader_of_pattern(pace_output: bool) -> (Vec<u8>, StreamEnd) {
+        let rt = small_journal_runtime();
+        let opened = rt
+            .open(pattern_writer("sleep 0.2;", pace_output))
+            .expect("open");
+        let _group = GroupGuard { pgid: opened.pid };
+        let window = Arc::new(OutputWindow::new(32 * 1024));
+        let (tx, mut rx) = mpsc::channel(4);
+        rt.attach(
+            &opened.session_id,
+            ChannelId::new("ssh"),
+            tx,
+            Some(0),
+            Some(window.clone()),
+        )
+        .await
+        .expect("attach");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        read_slowly(&mut rx, &window).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paced_session_delivers_everything_to_a_slow_reader_past_the_journal() {
+        let (out, end) = slow_reader_of_pattern(true).await;
+        assert_eq!(end.error, None);
+        assert_eq!(end.exit_code, Some(0));
+        assert_eq!(out.len(), PACED_TOTAL);
+        assert!(out == expected_pattern(), "the bytes arrive as written");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unpaced_session_passes_a_slow_reader_by() {
+        let (out, end) = slow_reader_of_pattern(false).await;
+        assert!(
+            end.error
+                .as_deref()
+                .is_some_and(|error| error.contains("fell behind")),
+            "{end:?}"
+        );
+        assert!(out.len() < PACED_TOTAL);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paced_session_holds_its_output_for_its_first_attach() {
+        let rt = small_journal_runtime();
+        let opened = rt.open(pattern_writer("", true)).expect("open");
+        let _group = GroupGuard { pgid: opened.pid };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let entry = rt.registry.get(&opened.session_id).expect("entry");
+        {
+            let journal = entry.journal.lock().expect("journal");
+            assert_eq!(
+                journal.first_seq(),
+                0,
+                "nothing was dropped before the attach"
+            );
+            let held = journal.bytes_since(0).expect("retained");
+            assert!(held > 0 && held < 32 * 1024, "held {held} bytes");
+        }
+        assert_eq!(entry.exit_status(), None, "the writer waits for its reader");
+        let window = Arc::new(OutputWindow::new(32 * 1024));
+        let (tx, mut rx) = mpsc::channel(4);
+        rt.attach(
+            &opened.session_id,
+            ChannelId::new("ssh"),
+            tx,
+            Some(0),
+            Some(window.clone()),
+        )
+        .await
+        .expect("attach");
+        let (out, end) = read_slowly(&mut rx, &window).await;
+        assert_eq!((end.error, end.exit_code), (None, Some(0)));
+        assert!(out == expected_pattern(), "the bytes arrive as written");
+    }
+
+    /// Wait up to five seconds for a session's exit to be published.
+    async fn exited_within_5s(rt: &SessionRuntime, session_id: &SessionId) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rt
+                .registry
+                .get(session_id)
+                .is_some_and(|entry| entry.exit_status().is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_paced_session_ends_it_before_anything_attached() {
+        let rt = small_journal_runtime();
+        let opened = rt
+            .open(OpenSessionArgs {
+                pace_output: true,
+                ..session_args(&["-c", "yes"], 80, 24)
+            })
+            .expect("open");
+        let _group = GroupGuard { pgid: opened.pid };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rt.close(&opened.session_id).expect("close");
+        assert!(exited_within_5s(&rt, &opened.session_id).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_paced_session_ends_it_and_its_stalled_attachment() {
+        let rt = small_journal_runtime();
+        let opened = rt
+            .open(OpenSessionArgs {
+                pace_output: true,
+                ..session_args(&["-c", "yes"], 80, 24)
+            })
+            .expect("open");
+        let _group = GroupGuard { pgid: opened.pid };
+        // A client that never grants credits back.
+        let (tx, mut rx) = mpsc::channel(64);
+        rt.attach(
+            &opened.session_id,
+            ChannelId::new("ssh"),
+            tx,
+            Some(0),
+            Some(Arc::new(OutputWindow::new(4 * 1024))),
+        )
+        .await
+        .expect("attach");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rt.close(&opened.session_id).expect("close");
+        assert!(exited_within_5s(&rt, &opened.session_id).await);
+        rt.detach(&ChannelId::new("ssh"));
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the attachment ends");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paced_session_runs_free_once_its_last_attachment_detaches() {
+        let rt = small_journal_runtime();
+        let opened = rt.open(pattern_writer("", true)).expect("open");
+        let _group = GroupGuard { pgid: opened.pid };
+        let (tx, _rx) = mpsc::channel(64);
+        rt.attach(
+            &opened.session_id,
+            ChannelId::new("ssh"),
+            tx,
+            Some(0),
+            Some(Arc::new(OutputWindow::new(4 * 1024))),
+        )
+        .await
+        .expect("attach");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let entry = rt.registry.get(&opened.session_id).expect("entry");
+        assert_eq!(entry.exit_status(), None, "the writer waits for its reader");
+        rt.detach(&ChannelId::new("ssh"));
+        assert!(exited_within_5s(&rt, &opened.session_id).await);
+        assert_eq!(entry.exit_status(), Some((Some(0), None)));
+    }
+
+    #[test]
+    fn a_pipe_session_cannot_be_paced() {
+        let rt = runtime();
+        let error = rt
+            .open(OpenSessionArgs {
+                pace_output: true,
+                mode: SessionMode::Pipe,
+                ..session_args(&["-c", "true"], 0, 0)
+            })
+            .expect_err("refused");
+        assert!(error.message.contains("PTY"), "{error:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn detach_cancels_backpressured_replay_of_an_exited_session() {
         let rt = runtime();
@@ -2750,6 +3158,7 @@ mod tests {
         let script = r#"printf 'len=%s pw=%s end' "${#PGPASSWORD}" "$PGPASSWORD""#;
         let opened = rt
             .open(OpenSessionArgs {
+                pace_output: false,
                 secret_env: vec![sealant_protocol::SecretEnvVar {
                     key: "PGPASSWORD".to_owned(),
                     value,
@@ -3199,6 +3608,7 @@ mod tests {
 
     fn pipe_args(args: &[&str]) -> OpenSessionArgs {
         OpenSessionArgs {
+            pace_output: false,
             user: None,
             mode: SessionMode::Pipe,
             ..session_args(args, 0, 0)

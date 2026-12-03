@@ -39,8 +39,9 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   credits ([`sealant_runtime_core::OutputWindow`]): it sends at most that many bytes, plus one
 ///   frame, that the client has not granted back with a window update on the channel. Only the
 ///   channel's own pump waits for them; the connection's reader, its other channels and its
-///   requests never do, and a session's PTY and journal never do. A channel opened without it is
-///   paced as before.
+///   requests never do, and a session's PTY and journal never do, unless the session was opened
+///   with `paceOutput` (`session.pace-output.v1`). A channel opened without it is paced as
+///   before.
 /// - `dotfiles.user`: the dotfiles applier runs as a given user into their home through
 ///   `dotfiles.apply`, which answers once the files are applied and runs `./install.sh` after
 ///   them as a managed process of that user.
@@ -86,6 +87,13 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// The three `events.*spool*` and `events.live-ack.v1` names ([`SPOOL_SUPPORTS`]) are reported
 /// only while the daemon spools events: a spool directory is set and opened.
+/// - `session.pace-output.v1`: `openSession` takes `paceOutput` for a PTY session one reader
+///   owns, such as an SSH terminal: the daemon stops reading the terminal while the session's
+///   slowest attachment is a bounded amount behind (a quarter of a journal segment, at most
+///   4 MiB), so the leader waits in its writes and no attachment falls past the journal. Before
+///   the first attach the hold is at the journal's start; it lifts once every attachment has
+///   gone, the session is closed or its leader exits. A session opened without it never waits
+///   for its readers.
 /// - `sftp.user`: `openSftp` takes a `user` too: the `sftp-server` runs as them, admitted as for
 ///   `exec`.
 /// - `restore.owner_map`: a capture restore takes an owner map (`SEALANT_CAPTURE_OWNER_MAP`),
@@ -109,6 +117,7 @@ pub const SUPPORTS: &[&str] = &[
     "forward.owner",
     "process.secret-env.v1",
     "restore.owner_map",
+    "session.pace-output.v1",
     "sftp.user",
 ];
 
@@ -2789,6 +2798,7 @@ mod tests {
         let opened = send(
             &runtime,
             Command::OpenSession(OpenSessionArgs {
+                pace_output: false,
                 user: None,
                 execution_id: Some(ExecutionId::new("shell".to_owned())),
                 shell: Some("/bin/sleep".to_owned()),

@@ -872,6 +872,7 @@ impl From<OpenSessionArgs> for wire::OpenSessionArgs {
             term: a.term,
             mode: enum_i32::<_, wire::SessionMode>(a.mode),
             user: a.user,
+            pace_output: a.pace_output,
         }
     }
 }
@@ -890,6 +891,7 @@ impl TryFrom<wire::OpenSessionArgs> for OpenSessionArgs {
             term: a.term,
             mode: session_mode_or_default(a.mode)?,
             user: a.user,
+            pace_output: a.pace_output,
         })
     }
 }
@@ -2164,6 +2166,7 @@ mod tests {
                 output_window_bytes: None,
             }),
             Command::OpenSession(OpenSessionArgs {
+                pace_output: false,
                 user: None,
                 execution_id: None,
                 shell: None,
@@ -2195,6 +2198,7 @@ mod tests {
         let msg = ClientMessage::Request(ControlRequest::new(
             RequestId::new("req_2"),
             Command::OpenSession(OpenSessionArgs {
+                pace_output: false,
                 user: Some("40031".to_owned()),
                 execution_id: Some(ExecutionId::new("run-8")),
                 shell: Some("codex".to_owned()),
@@ -2214,6 +2218,7 @@ mod tests {
 
         // A pre-pipe client never sets the field: the wire default (0 = unspecified) is PTY.
         let wire_args = wire::OpenSessionArgs {
+            pace_output: false,
             execution_id: None,
             shell: None,
             args: vec![],

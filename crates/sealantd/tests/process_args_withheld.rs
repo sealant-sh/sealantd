@@ -189,6 +189,7 @@ async fn exec_and_session_publish_counts_never_argument_text() {
         &mut stdin,
         "session",
         Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: None,
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),

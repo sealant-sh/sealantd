@@ -404,6 +404,12 @@ message OpenSessionArgs {
   // Run the leader as this user: a login name or a decimal uid.
   optional string user = 10;
   repeated SecretEnvVar secret_env = 11;
+  // A PTY session for one reader (`session.pace-output.v1`): the daemon stops reading the
+  // terminal while the slowest attachment is a bounded amount behind, so the leader waits in its
+  // writes instead of the journal passing that attachment. Before the first attach the hold is
+  // at the journal's start; it lifts once every attachment has gone, the session is closed or
+  // its leader exits. Refused for a pipe session. A daemon without the capability ignores it.
+  bool pace_output = 12;
 }
 
 message RuntimeGracefulShutdownArgs { optional uint64 grace_millis = 1; }
@@ -429,7 +435,8 @@ message AttachSessionArgs {
   // the first retained record) before live frames; data-frame `seq` values are journal sequences.
   // Absent = live tail only (no replay).
   optional uint64 from_sequence = 3;
-  // Only this subscription waits for its credits, never the session or its journal.
+  // Only this subscription waits for its credits, never the session or its journal, unless the
+  // session was opened with `pace_output`.
   // Pace the channel's output with credits (`channel.output-window.v1`): the daemon sends at most
   // this many bytes, plus one frame, that the client has not granted back with a window update
   // on the channel, and waits for more. Absent or 0: no credits. A daemon without the capability

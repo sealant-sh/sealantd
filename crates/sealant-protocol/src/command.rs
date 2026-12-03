@@ -274,6 +274,13 @@ pub struct OpenSessionArgs {
     /// Run the leader as this user, as [`ExecArgs::user`] does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Pace a PTY session's output by its slowest attachment (`session.pace-output.v1`): the
+    /// daemon stops reading the terminal while that attachment is a bounded amount behind, so the
+    /// leader waits in its writes instead of the journal passing the attachment. For a session
+    /// one reader owns, such as an SSH terminal; a shared session leaves it off, so no viewer
+    /// holds up the others. Refused for a pipe session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pace_output: bool,
 }
 
 /// How a session's leader is wired to the daemon.

@@ -171,6 +171,7 @@ impl Client {
     async fn open_leader(&mut self, shell: String, args: Vec<String>, port: u16) -> SessionOpened {
         let response = self
             .request(Command::OpenSession(OpenSessionArgs {
+                pace_output: false,
                 user: None,
                 execution_id: None,
                 shell: Some(shell),
