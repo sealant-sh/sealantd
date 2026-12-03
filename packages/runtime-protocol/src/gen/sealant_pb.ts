@@ -1314,7 +1314,8 @@ export type AttachSessionArgs = Message<"sealant.v1.AttachSessionArgs"> & {
   fromSequence?: bigint | undefined;
 
   /**
-   * Only this subscription waits for its credits, never the session or its journal.
+   * Only this subscription waits for its credits, never the session or its journal, unless the
+   * session was opened with `pace_output`.
    * Pace the channel's output with credits (`channel.output-window.v1`): the daemon sends at most
    * this many bytes, plus one frame, that the client has not granted back with a window update
    * on the channel, and waits for more. Absent or 0: no credits. A daemon without the capability

@@ -221,7 +221,8 @@ export interface AttachSessionOptions {
    */
   fromSequence?: number | bigint;
   /** This channel's output window, in place of {@link ClientOptions.outputWindowBytes} (`0` for
-   * none). Only the subscription waits for it: the session and its journal never do. */
+   * none). Only the subscription waits for it: the session and its journal never do, unless the
+   * session was opened with {@link OpenSessionOptions.paceOutput}. */
   outputWindowBytes?: number;
 }
 

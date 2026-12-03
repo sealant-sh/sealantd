@@ -39,8 +39,9 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   credits ([`sealant_runtime_core::OutputWindow`]): it sends at most that many bytes, plus one
 ///   frame, that the client has not granted back with a window update on the channel. Only the
 ///   channel's own pump waits for them; the connection's reader, its other channels and its
-///   requests never do, and a session's PTY and journal never do. A channel opened without it is
-///   paced as before.
+///   requests never do, and a session's PTY and journal never do, unless the session was opened
+///   with `paceOutput` (`session.pace-output.v1`). A channel opened without it is paced as
+///   before.
 /// - `dotfiles.user`: the dotfiles applier runs as a given user into their home through
 ///   `dotfiles.apply`, which answers once the files are applied and runs `./install.sh` after
 ///   them as a managed process of that user.
