@@ -97,9 +97,12 @@ export function encodeFrame(body: Uint8Array): Buffer {
   return Buffer.concat([header, Buffer.from(body)]);
 }
 
-/** Incremental frame decoder: feed socket chunks, get decoded `ServerMessage`s back. */
+const EMPTY = Buffer.alloc(0);
+
+/** Incremental frame decoder: feed socket chunks, get decoded `ServerMessage`s back. Between
+ * chunks it holds at most one partial frame, in a buffer of its own. */
 export class FrameDecoder {
-  #buffer: Buffer = Buffer.alloc(0);
+  #buffer: Buffer = EMPTY;
   #maxFrameBytes: number;
 
   constructor(maxFrameBytes: number = DEFAULT_MAX_FRAME_BYTES) {
@@ -107,21 +110,69 @@ export class FrameDecoder {
   }
 
   push(chunk: Buffer): ServerMessage[] {
-    this.#buffer = this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
     const messages: ServerMessage[] = [];
-    while (this.#buffer.length >= 4) {
-      const length = this.#buffer.readUInt32BE(0);
-      if (length > this.#maxFrameBytes) {
-        throw new Error(`frame length ${length} exceeds maximum ${this.#maxFrameBytes}`);
+    let rest = chunk;
+    let held = this.#buffer;
+    if (held.length > 0) {
+      // Finish the held frame with only the bytes of the chunk it still needs; the rest of the
+      // chunk decodes in place instead of being copied into a join with the held bytes.
+      if (held.length < 4) {
+        const take = Math.min(4 - held.length, rest.length);
+        held = Buffer.concat([held, rest.subarray(0, take)]);
+        rest = rest.subarray(take);
       }
-      if (this.#buffer.length < 4 + length) {
+      if (held.length >= 4) {
+        const total = 4 + this.#frameLength(held);
+        const take = Math.min(total - held.length, rest.length);
+        if (take > 0) {
+          held = Buffer.concat([held, rest.subarray(0, take)]);
+          rest = rest.subarray(take);
+        }
+        if (held.length === total) {
+          messages.push(decodeServer(held.subarray(4)));
+          held = EMPTY;
+        }
+      }
+      if (held.length > 0) {
+        // Still short of a frame, so the chunk is used up.
+        this.#buffer = ownBytes(held);
+        return messages;
+      }
+    }
+    while (rest.length >= 4) {
+      const length = this.#frameLength(rest);
+      if (rest.length < 4 + length) {
         break;
       }
-      messages.push(decodeServer(this.#buffer.subarray(4, 4 + length)));
-      this.#buffer = this.#buffer.subarray(4 + length);
+      messages.push(decodeServer(rest.subarray(4, 4 + length)));
+      rest = rest.subarray(4 + length);
     }
+    this.#buffer = ownBytes(rest);
     return messages;
   }
+
+  #frameLength(buffer: Buffer): number {
+    const length = buffer.readUInt32BE(0);
+    if (length > this.#maxFrameBytes) {
+      throw new Error(`frame length ${length} exceeds maximum ${this.#maxFrameBytes}`);
+    }
+    return length;
+  }
+}
+
+/** The leftover a decoder keeps until the next chunk. A slice of the chunk would keep the whole
+ * chunk alive with it (other frames, a reused read buffer), so a slice of something larger is
+ * copied into a buffer that holds only its own bytes. An empty leftover keeps nothing. */
+function ownBytes(leftover: Buffer): Buffer {
+  if (leftover.length === 0) {
+    return EMPTY;
+  }
+  if (leftover.length === leftover.buffer.byteLength) {
+    return leftover;
+  }
+  const copy = Buffer.allocUnsafeSlow(leftover.length);
+  leftover.copy(copy);
+  return copy;
 }
 
 /** Narrow a server message to its response (or `undefined`). */
