@@ -11,13 +11,13 @@ use sealant_protocol::{
     StreamFrame, StreamKind, StreamOffset,
 };
 use sealant_runtime_core::{
-    Clock, FinishReason, IdGenerator, Redactor, RuntimeConfig, RuntimeStatus,
+    Clock, FinishReason, IdGenerator, OutputWindow, Redactor, RuntimeConfig, RuntimeStatus,
 };
 use sealant_telemetry::{Correlation, EventBus, StreamRecorder};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::SessionMark;
 use crate::registry::{ProcessEntry, ProcessRegistry};
@@ -33,8 +33,10 @@ use crate::signals;
 ///
 /// Awaiting `out_tx.send(...)` is the backpressure: a capture task only reads its next pipe chunk
 /// once the gateway accepts the previous one, so a slow gateway throttles the pipe drain and the
-/// kernel pipe buffer backpressures the process. The bytes are forwarded raw (never redacted or
-/// coalesced); the parallel `IoChunk` tap keeps applying redaction independently.
+/// kernel pipe buffer backpressures the process. A channel with an output window
+/// ([`AttachSink::with_window`]) also waits for its client's credits before each chunk. The bytes
+/// are forwarded raw (never redacted or coalesced); the parallel `IoChunk` tap keeps applying
+/// redaction independently.
 #[derive(Debug, Clone)]
 pub struct AttachSink {
     /// The channel the process output streams on.
@@ -48,7 +50,17 @@ pub struct AttachSink {
     stalled: Arc<AtomicBool>,
     /// The sink stderr streams on, when it has a channel of its own.
     stderr: Option<Box<AttachSink>>,
+    /// The channel's credits (`channel.output-window.v1`), when the client asked for them.
+    window: Option<Arc<OutputWindow>>,
+    /// Told once the process is finished and its channels' `End`s are sent or handed off
+    /// ([`AttachSink::on_finish`]).
+    finished: Option<Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>>,
 }
+
+/// How long an attached exec's last `End`s, which found the connection's queue still full when
+/// the post-exit drain ended, go on waiting for room after the process is gone. A client that
+/// reads again within it still learns how the process ended.
+const LATE_END_WAIT: Duration = Duration::from_secs(30);
 
 impl AttachSink {
     /// Create a fresh attach sink for `channel_id` bound to the connection's `out_tx`.
@@ -60,16 +72,49 @@ impl AttachSink {
             seq: Arc::new(AtomicU64::new(0)),
             stalled: Arc::new(AtomicBool::new(false)),
             stderr: None,
+            window: None,
+            finished: None,
         }
     }
 
     /// Stream stderr on `channel_id`, a read-only channel of its own on the same connection,
-    /// instead of mixing it into this one. It gets its own `End` once the process's output is
-    /// drained, sent before this channel's `End` with the exit.
+    /// instead of mixing it into this one, paced by `window` when it has one. It gets its own
+    /// `End` once the process's output is drained, sent before this channel's `End` with the exit.
     #[must_use]
-    pub fn with_stderr(mut self, channel_id: ChannelId) -> Self {
-        self.stderr = Some(Box::new(Self::new(channel_id, self.out_tx.clone())));
+    pub fn with_stderr(mut self, channel_id: ChannelId, window: Option<Arc<OutputWindow>>) -> Self {
+        let mut stderr = Self::new(channel_id, self.out_tx.clone());
+        stderr.window = window;
+        self.stderr = Some(Box::new(stderr));
         self
+    }
+
+    /// Pace this channel with `window`: each chunk waits for some credit first. While the
+    /// process runs it waits as long as the client takes; once it has exited, only until the
+    /// post-exit drain ends, as a full queue does.
+    #[must_use]
+    pub fn with_window(mut self, window: Option<Arc<OutputWindow>>) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// Resolve `finished` once the process is finished: reaped, its output drained, and its
+    /// channels' `End`s sent, or left to a task that sends them once the client reads again.
+    /// Nothing more comes on the channels after it but those `End`s, so the connection can forget
+    /// them. A sink dropped without its process starting drops it unresolved.
+    #[must_use]
+    pub fn on_finish(mut self, finished: oneshot::Sender<()>) -> Self {
+        self.finished = Some(Arc::new(std::sync::Mutex::new(Some(finished))));
+        self
+    }
+
+    fn finish(&self) {
+        let finished = self
+            .finished
+            .as_ref()
+            .and_then(|finished| finished.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some(finished) = finished {
+            let _ = finished.send(());
+        }
     }
 
     /// The sink `stream`'s bytes go to.
@@ -80,28 +125,49 @@ impl AttachSink {
         }
     }
 
-    /// Send this channel's `End`. A client that stopped reading gets it only if there is room for
-    /// it, and none holds up the exit's report past the post-exit drain.
-    async fn end(&self, mut end: StreamEnd, wait: Duration) {
-        let stalled = self.stalled.load(Ordering::Relaxed);
-        if stalled {
+    /// This channel's `End` frame.
+    fn end_frame(&self, mut end: StreamEnd) -> ServerMessage {
+        if self.stalled.load(Ordering::Relaxed) {
             end.error = Some(
                 "the client took none of the output after the process exited; the rest was not \
                  sent"
                     .to_owned(),
             );
         }
-        let frame = ServerMessage::Stream(StreamFrame::end(self.channel_id.clone(), u64::MAX, end));
-        if stalled {
-            let _ = self.out_tx.try_send(frame);
-        } else {
-            let _ = tokio::time::timeout(wait, self.out_tx.send(frame)).await;
+        ServerMessage::Stream(StreamFrame::end(self.channel_id.clone(), u64::MAX, end))
+    }
+
+    /// Send this channel's `End`, waiting at most `wait` for room (none for a client that
+    /// already stopped reading), so none holds up the exit's report past the post-exit drain.
+    /// Hands the frame back when the queue is still full: the caller sends it later, once there
+    /// is room ([`send_late_ends`]), rather than leave a client that reads again waiting for it.
+    async fn end(&self, end: StreamEnd, wait: Duration) -> Option<ServerMessage> {
+        let frame = self.end_frame(end);
+        let frame = match self.out_tx.try_send(frame) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return None,
+            Err(mpsc::error::TrySendError::Full(frame)) => frame,
+        };
+        if self.stalled.load(Ordering::Relaxed) {
+            return Some(frame);
+        }
+        match tokio::time::timeout(wait, self.out_tx.reserve()).await {
+            Ok(Ok(permit)) => {
+                permit.send(frame);
+                None
+            }
+            // The connection is gone: nobody reads it.
+            Ok(Err(_)) => None,
+            Err(_) => Some(frame),
         }
     }
 
-    /// Forward one raw chunk over the channel, awaiting the send (backpressure). Returns `Err(())`
-    /// once the gateway queue is closed so the caller stops trying.
+    /// Forward one raw chunk over the channel, awaiting the client's credits, when the channel
+    /// has them, then the send (backpressure). Returns `Err(())` once the gateway queue or the
+    /// channel's window is closed so the caller stops trying.
     async fn forward(&self, data: &[u8]) -> Result<(), ()> {
+        if let Some(window) = &self.window {
+            window.spend(data.len()).await.map_err(|_| ())?;
+        }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let frame = StreamFrame::data(self.channel_id.clone(), seq, data);
         self.out_tx
@@ -499,18 +565,30 @@ impl ProcessRuntime {
             // telemetry).
             // A stderr channel of its own ends first, so a client waiting on the exit has read
             // all of both.
+            // An `End` that finds the queue still full goes later, in order, once there is room.
             if let Some(sink) = waiter_attach {
+                let mut late = Vec::new();
                 if let Some(stderr) = &sink.stderr {
-                    stderr
-                        .end(StreamEnd::default(), drain * DRAIN_WINDOWS)
-                        .await;
+                    late.extend(
+                        stderr
+                            .end(StreamEnd::default(), drain * DRAIN_WINDOWS)
+                            .await,
+                    );
                 }
                 let exit = StreamEnd {
                     exit_code: outcome.exit_code,
                     signal: outcome.signal,
                     error: None,
                 };
-                sink.end(exit, drain * DRAIN_WINDOWS).await;
+                if late.is_empty() {
+                    late.extend(sink.end(exit, drain * DRAIN_WINDOWS).await);
+                } else {
+                    late.push(sink.end_frame(exit));
+                }
+                if !late.is_empty() {
+                    send_late_ends(sink.out_tx.clone(), late);
+                }
+                sink.finish();
             }
             let duration_micros = start.elapsed().as_micros() as u64;
             waiter_entry.set_state(outcome.state);
@@ -617,6 +695,22 @@ impl ProcessRuntime {
         }
         wait_until_empty(&self.registry, Duration::from_secs(2)).await;
     }
+}
+
+/// Send an attached exec's `End`s that found the connection's queue full, in order, once there is
+/// room: the process is already reaped, and a client that reads again within [`LATE_END_WAIT`]
+/// still learns how it ended. Gives up at once if the connection closes.
+fn send_late_ends(out_tx: mpsc::Sender<ServerMessage>, frames: Vec<ServerMessage>) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(LATE_END_WAIT, async {
+            for frame in frames {
+                if out_tx.send(frame).await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+    });
 }
 
 async fn wait_until_empty(registry: &ProcessRegistry, within: Duration) {
@@ -857,6 +951,11 @@ async fn capture_stream<R: AsyncRead + Unpin + Send + 'static>(
             offset = offset.advance(n as u64);
         }
         last_byte = tokio::time::Instant::now();
+        // A pipe that always has more to read never makes this task wait, and recording a chunk
+        // takes real time. The task it last woke (the connection's writer, a request's answer)
+        // waits in this worker's slot, where no other worker takes it, until this task gives way:
+        // give way after each chunk, so a busy exec never holds up its connection.
+        tokio::task::yield_now().await;
     };
     if let Some(recorder) = &mut recorder {
         recorder.end(match captured {
@@ -949,6 +1048,7 @@ mod tests {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         }
     }
 
@@ -1345,10 +1445,30 @@ mod tests {
         .await
         .expect("the process leaves the registry");
         assert_eq!(rt.status.counts().0, 0, "the process slot is free");
-        // What the client finds when it reads again: only what was queued before.
+        // What the client finds when it reads again: what was queued before, then the channel's
+        // `End`, which waited for room rather than being dropped, saying how the process ended
+        // and that its output was not sent.
         assert!(
             matches!(out_rx.recv().await, Some(ServerMessage::Stream(f)) if f.channel_id == ChannelId::new("other"))
         );
+        let end = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("the End comes once there is room");
+        match end {
+            Some(ServerMessage::Stream(StreamFrame {
+                channel_id,
+                payload: sealant_protocol::StreamPayload::End(end),
+                ..
+            })) => {
+                assert_eq!(channel_id, ChannelId::new("chan_stalled"));
+                assert_eq!(end.exit_code, Some(3));
+                assert!(
+                    end.error
+                        .is_some_and(|e| e.contains("took none of the output"))
+                );
+            }
+            other => panic!("expected the channel's End, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -464,10 +464,13 @@ impl EventBus {
                 None
             }
         });
+        // Built before the check below, so its drop hands the claim back when there is nothing to
+        // send: this run's spool could not be read, and nothing else was held.
         let claim = BacklogClaim {
             bus: self.clone(),
             earlier,
             current,
+            finished: false,
         };
         if claim.earlier.is_none() && claim.current.is_none() {
             return None;
@@ -1032,6 +1035,9 @@ pub struct BacklogClaim {
     earlier: Option<SpoolSnapshot>,
     /// The spool as it was at the claim, and the range of this run's events it sends.
     current: Option<(SpoolSnapshot, Missed)>,
+    /// Set by [`BacklogClaim::finish`]. Dropped unset, the claim is handed back, whatever it
+    /// still holds, so the next claim is never refused for one that ended.
+    finished: bool,
 }
 
 impl BacklogClaim {
@@ -1070,6 +1076,7 @@ impl BacklogClaim {
     /// Every event was sent (and, for a caller that waits for it, stored by the client): the
     /// spool may delete them once acks reach them.
     pub fn finish(mut self) {
+        self.finished = true;
         let earlier = self.earlier.take().map(|s| s.max_sequence());
         let sent = self.current.take().map(|(_, missed)| missed);
         self.bus.claim_finished(earlier, sent);
@@ -1078,8 +1085,7 @@ impl BacklogClaim {
 
 impl Drop for BacklogClaim {
     fn drop(&mut self) {
-        // `finish` took both.
-        if self.earlier.is_none() && self.current.is_none() {
+        if self.finished {
             return;
         }
         let earlier = self.earlier.take().map(|mut snapshot| {
@@ -1367,6 +1373,46 @@ mod tests {
         }
         segments_become(dir.path(), 1).await;
         assert!(bus.claim_backlog().is_none(), "nothing was missed");
+    }
+
+    /// This run's spool cannot be read when a client claims what no sink received: the claim
+    /// sends nothing, and the next one, once the spool can be read again, sends it all.
+    #[tokio::test]
+    async fn a_claim_that_finds_the_spool_unreadable_leaves_the_next_one_free() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let rt = new_runtime_id();
+        let bus = Arc::new(EventBus::durable(
+            rt.clone(),
+            Arc::new(Clock::new()),
+            Arc::new(IdGenerator::new(&rt)),
+            64,
+            tiny_spool(dir.path().into()),
+            Duration::from_millis(5),
+        ));
+        let mut internal = bus.subscription();
+        bus.start_delivery().await;
+        // No sink is connected, so these are missed; nothing from an earlier run waits.
+        let missed: Vec<_> = (0..3).map(|_| publish(&bus, exited())).collect();
+        for id in &missed {
+            assert_eq!(&event(next(&mut internal).await).event_id, id);
+        }
+        // A segment the spool still lists is gone, so its snapshot fails.
+        let mut listed: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        listed.sort();
+        let oldest = listed.first().expect("a segment").clone();
+        let kept = dir.path().join("kept");
+        std::fs::rename(&oldest, &kept).expect("move the segment away");
+        assert!(bus.claim_backlog().is_none(), "nothing could be read");
+
+        // The disk recovers: the next claim gets the missed events.
+        std::fs::rename(&kept, &oldest).expect("put the segment back");
+        let mut claim = bus.claim_backlog().expect("the claim was handed back");
+        let ids: Vec<_> = drain(&mut claim).into_iter().map(|e| e.event_id).collect();
+        assert_eq!(ids, missed);
+        claim.finish();
     }
 
     fn tiny_bus(dir: &std::path::Path) -> Arc<EventBus> {

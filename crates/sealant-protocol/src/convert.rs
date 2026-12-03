@@ -830,6 +830,7 @@ impl From<ExecArgs> for wire::ExecArgs {
             attach: a.attach,
             user: a.user,
             separate_stderr: a.separate_stderr,
+            output_window_bytes: a.output_window_bytes,
         }
     }
 }
@@ -852,6 +853,7 @@ impl TryFrom<wire::ExecArgs> for ExecArgs {
             attach: a.attach,
             user: a.user,
             separate_stderr: a.separate_stderr,
+            output_window_bytes: a.output_window_bytes,
         })
     }
 }
@@ -898,6 +900,7 @@ impl From<AttachSessionArgs> for wire::AttachSessionArgs {
             session_id: a.session_id.into_inner(),
             mode: enum_i32::<_, wire::AttachMode>(a.mode),
             from_sequence: a.from_sequence,
+            output_window_bytes: a.output_window_bytes,
         }
     }
 }
@@ -908,6 +911,7 @@ impl TryFrom<wire::AttachSessionArgs> for AttachSessionArgs {
             session_id: SessionId::new(a.session_id),
             mode: attach_mode(a.mode)?,
             from_sequence: a.from_sequence,
+            output_window_bytes: a.output_window_bytes,
         })
     }
 }
@@ -944,6 +948,7 @@ impl From<OpenForwardArgs> for wire::OpenForwardArgs {
             },
             dedicated: a.dedicated.then_some(true),
             owner_session_id: opt_id(a.owner_session_id),
+            output_window_bytes: a.output_window_bytes,
         }
     }
 }
@@ -961,6 +966,7 @@ impl From<wire::OpenForwardArgs> for OpenForwardArgs {
             },
             dedicated: a.dedicated.unwrap_or(false),
             owner_session_id: a.owner_session_id.map(SessionId::new),
+            output_window_bytes: a.output_window_bytes,
         }
     }
 }
@@ -971,6 +977,7 @@ impl From<OpenSftpArgs> for wire::OpenSftpArgs {
             execution_id: opt_id(a.execution_id),
             cwd: a.cwd,
             user: a.user,
+            output_window_bytes: a.output_window_bytes,
         }
     }
 }
@@ -980,6 +987,7 @@ impl From<wire::OpenSftpArgs> for OpenSftpArgs {
             execution_id: a.execution_id.map(ExecutionId::new),
             cwd: a.cwd,
             user: a.user,
+            output_window_bytes: a.output_window_bytes,
         }
     }
 }
@@ -1112,6 +1120,7 @@ impl From<Command> for wire::command::Command {
                 through_sequence: through_sequence.get(),
                 lost,
             }),
+            Command::EventsMute => W::EventsMute(wire::Empty {}),
             Command::AttachSession(a) => W::AttachSession(a.into()),
             Command::DetachSession { channel_id } => W::DetachSession(wire::DetachSessionArgs {
                 channel_id: channel_id.into_inner(),
@@ -1227,6 +1236,7 @@ impl TryFrom<wire::command::Command> for Command {
                 through_sequence: Sequence(a.through_sequence),
                 lost: a.lost,
             },
+            W::EventsMute(_) => Command::EventsMute,
             W::AttachSession(a) => Command::AttachSession(a.try_into()?),
             W::DetachSession(a) => Command::DetachSession {
                 channel_id: ChannelId::new(a.channel_id),
@@ -2118,6 +2128,7 @@ mod tests {
                 background: false,
                 capture: None,
                 graceful_signal: Some(Signal::Term),
+                output_window_bytes: Some(2 << 20),
             }),
         ));
         let bytes = encode_client(&msg);
@@ -2150,6 +2161,7 @@ mod tests {
                 background: false,
                 capture: None,
                 graceful_signal: None,
+                output_window_bytes: None,
             }),
             Command::OpenSession(OpenSessionArgs {
                 user: None,
@@ -2377,6 +2389,7 @@ mod tests {
                 through_sequence: Sequence(0),
                 lost: true,
             },
+            Command::EventsMute,
         ] {
             let request =
                 ClientMessage::Request(ControlRequest::new(RequestId::new("req_replay"), command));
@@ -2711,6 +2724,7 @@ mod tests {
                 from_sequence: None,
                 session_id: SessionId::new("ses_1"),
                 mode: AttachMode::Interactive,
+                output_window_bytes: Some(1 << 20),
             }),
         ));
         let bytes = encode_client(&msg);
@@ -2728,6 +2742,7 @@ mod tests {
                 protocol: ForwardProtocol::Udp,
                 dedicated: true,
                 owner_session_id: Some(SessionId::new("sess_1")),
+                output_window_bytes: Some(512 * 1024),
             }),
         ));
         let bytes = encode_client(&msg);
@@ -2752,6 +2767,7 @@ mod tests {
                 execution_id: None,
                 cwd: Some("/work".to_owned()),
                 user: Some("mbob".to_owned()),
+                output_window_bytes: Some(64 * 1024),
             }),
         ));
         let bytes = encode_client(&msg);

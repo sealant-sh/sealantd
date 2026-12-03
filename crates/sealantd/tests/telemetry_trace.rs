@@ -134,6 +134,7 @@ async fn a_traced_request_is_exported_in_the_callers_trace_and_no_canary_with_it
                 background: false,
                 capture: None,
                 graceful_signal: None,
+                output_window_bytes: None,
             }),
         ),
     )

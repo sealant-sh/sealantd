@@ -66,6 +66,7 @@ async fn reaper_never_steals_fast_exiting_owned_children() {
                     background: false,
                     capture: None,
                     graceful_signal: None,
+                    output_window_bytes: None,
                 },
                 None,
                 None,

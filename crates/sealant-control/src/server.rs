@@ -345,7 +345,8 @@ fn busy(request_id: RequestId) -> ControlResponse {
 
 /// Route one inbound stream frame from the gateway to the registered far-end sink. `Data`/
 /// `WindowUpdate` are forwarded; an `End` forwards then deregisters (half-close). Unknown channels
-/// are dropped silently (the channel may have already torn down).
+/// are dropped silently (the channel may have already torn down). A `WindowUpdate` on a channel
+/// with an output window grants its credits instead ([`ConnHandle::grant_output`]).
 ///
 /// A channel whose queue is full holds the reader, which is the connection's flow control, but
 /// only while its far end takes something: one that takes nothing for `stall` is closed on its
@@ -356,6 +357,13 @@ async fn route_inbound_stream(conn: &ConnHandle, frame: StreamFrame, stall: Dura
         payload,
         ..
     } = frame;
+    // Credits for a channel's output go to its window, never into its inbound queue: granting
+    // them waits on nothing, so a channel whose input is full still gets its output going.
+    if let StreamPayload::WindowUpdate { credits } = &payload
+        && conn.grant_output(&channel_id, *credits)
+    {
+        return;
+    }
     let is_end = matches!(payload, StreamPayload::End(_));
     let sink = conn.channels.lock().await.get(&channel_id).cloned();
     if let Some(sink) = sink
@@ -443,6 +451,8 @@ pub async fn handle_connection<S, R, W>(
         stop_events: Arc::new(Notify::new()),
         closed: CancellationToken::new(),
         live_events: Arc::new(Mutex::new(())),
+        windows: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        events_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     // Writer task: the single owner of the write half; drains responses and forwarded events.
@@ -600,6 +610,8 @@ pub async fn handle_connection<S, R, W>(
     // capture, a shutdown), so one that opened a channel has registered its closer before the
     // closers run.
     conn.closed.cancel();
+    // A pump waiting for its client's credits stops now: no more will come.
+    conn.close_output_windows();
     beside.finish().await;
     let drained: Vec<_> = closers.lock().await.drain().map(|(_, c)| c).collect();
     for closer in drained {

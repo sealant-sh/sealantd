@@ -95,6 +95,7 @@ fn sh(script: &str, cwd: &Path) -> ExecArgs {
         background: false,
         capture: None,
         graceful_signal: None,
+        output_window_bytes: None,
     }
 }
 

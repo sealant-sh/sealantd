@@ -20,6 +20,12 @@ export interface ChannelTransport {
   inboundQueued(delta: number): void;
   /** Send a `StreamFrame::End` for this channel (half-close from the client side). */
   sendEnd(channelId: string, end?: StreamEnd): void;
+  /**
+   * Grant sealantd `credits` more bytes of this channel's output (`channel.output-window.v1`),
+   * as a `StreamFrame::WindowUpdate`. Needed only by a channel opened with
+   * {@link ChannelOptions.outputWindowBytes}.
+   */
+  sendWindow?(channelId: string, credits: number): void;
   /** Detach this channel from the client's demux table once it is fully closed. */
   release(channelId: string): void;
   /**
@@ -66,6 +72,14 @@ export interface ChannelOptions {
    * Default `true`.
    */
   writable?: boolean;
+  /**
+   * The output window the channel was opened with (`channel.output-window.v1`): sealantd sends
+   * at most this many bytes, plus one frame, that the channel has not granted back. The channel
+   * grants each chunk back once its reader takes it, in batches of a quarter of the window, so
+   * what it holds unread stays within the window however slowly it is read. Omit for a channel
+   * opened without one.
+   */
+  outputWindowBytes?: number;
 }
 
 /**
@@ -103,7 +117,10 @@ export type ChannelClose =
  *
  * Flow control is the connection's: `write` returns `false` once the connection's outbound buffer
  * is full ({@link Channel.drained} says when to go on), and the daemon stops reading a channel's
- * source while the connection is not read. On a channel sealantd paces with credits (an attached
+ * source while the connection is not read. A channel opened with an output window
+ * ({@link ChannelOptions.outputWindowBytes}) is paced by its own reader instead: sealantd sends no
+ * more than the window ahead of it, so a slow reader holds back only its channel, never the
+ * connection, and never overflows. On a channel sealantd paces with credits (an attached
  * exec's stdin, `exec.attach-stdin-window.v1`), its first window update switches the channel to
  * them: past the credits granted, `write` holds the bytes here and returns `false`, and they go
  * out, and `drained()` resolves, as sealantd grants more. A writer that waits on `drained()`
@@ -134,6 +151,9 @@ export class Channel implements AsyncIterable<Uint8Array> {
   #endQueued: { end: StreamEnd | undefined } | undefined;
   /** Writers waiting for {@link Channel.#unsent} to go out. */
   #unsentWaiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+  /** The bytes read since the last grant, and how many make a grant; `undefined` on a channel
+   * opened without an output window. */
+  #output: { read: number; grantEvery: number } | undefined;
   /** Fully closed: both halves are done. Inbound iterator completes and `closed` resolves. */
   #closed = false;
   #close?: ChannelClose;
@@ -154,6 +174,13 @@ export class Channel implements AsyncIterable<Uint8Array> {
     this.#maxInboundBytes = max;
     this.#readOnly = options.writable === false;
     this.#outboundClosed = this.#readOnly;
+    const window = options.outputWindowBytes;
+    if (window !== undefined) {
+      if (!(Number.isSafeInteger(window) && window > 0)) {
+        throw new RangeError(`outputWindowBytes must be a positive integer, got ${window}`);
+      }
+      this.#output = { read: 0, grantEvery: Math.max(1, Math.floor(window / 4)) };
+    }
     this.closed = new Promise((resolve) => {
       this.#resolveClosed = resolve;
     });
@@ -188,6 +215,7 @@ export class Channel implements AsyncIterable<Uint8Array> {
     const frame: ChannelFrame = { seq, data };
     const waiter = this.#waiters.shift();
     if (waiter) {
+      this.#read(data.byteLength);
       waiter({ value: frame, done: false });
     } else if (this.#queuedBytes + data.byteLength > this.#maxInboundBytes) {
       this.overflow();
@@ -215,6 +243,22 @@ export class Channel implements AsyncIterable<Uint8Array> {
       // The connection is going: nothing more will arrive anyway.
     }
     this.#finish({ kind: "error", error });
+  }
+
+  /** The reader took `bytes` of the channel's output: grant them back to sealantd once a batch
+   * is due, on a channel with an output window. */
+  #read(bytes: number): void {
+    const output = this.#output;
+    if (output === undefined || this.#closed) return;
+    output.read += bytes;
+    if (output.read < output.grantEvery) return;
+    const credits = output.read;
+    output.read = 0;
+    try {
+      this.#transport.sendWindow?.(this.channelId, credits);
+    } catch {
+      // The connection is going: the channel fails with it.
+    }
   }
 
   /** sealantd granted `credits` more for this channel's input: send what waits for them. The
@@ -384,6 +428,7 @@ export class Channel implements AsyncIterable<Uint8Array> {
         if (queued !== undefined) {
           this.#queuedBytes -= queued.data.byteLength;
           this.#transport.inboundQueued(-queued.data.byteLength);
+          this.#read(queued.data.byteLength);
           return Promise.resolve({ value: queued, done: false });
         }
         const overflow = this.#overflow;

@@ -133,6 +133,7 @@ async fn a_secret_env_reaches_its_process_and_no_record_holds_its_value() {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         }),
     )
     .await;

@@ -34,6 +34,13 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// What this daemon can do beyond the protocol schema, by name ([`Capabilities::supports`]):
 ///
+/// - `channel.output-window.v1`: `exec` (attached), `attachSession`, `openForward` and `openSftp`
+///   take `outputWindowBytes`, which paces what the daemon sends on the channel by the client's
+///   credits ([`sealant_runtime_core::OutputWindow`]): it sends at most that many bytes, plus one
+///   frame, that the client has not granted back with a window update on the channel. Only the
+///   channel's own pump waits for them; the connection's reader, its other channels and its
+///   requests never do, and a session's PTY and journal never do. A channel opened without it is
+///   paced as before.
 /// - `dotfiles.user`: the dotfiles applier runs as a given user into their home through
 ///   `dotfiles.apply`, which answers once the files are applied and runs `./install.sh` after
 ///   them as a managed process of that user.
@@ -62,6 +69,8 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   process (its output, a session's input and journal, the spool) until its readers end; a
 ///   refused entry starts nothing. A daemon without it ignores the field, so a client sends it
 ///   only to one that names it.
+/// - `events.mute.v1`: `events.mute` sends the connection no more events, as a dedicated forward's
+///   is; refused on a connection that asked for the spool, and a muted one is refused the spool.
 /// - `events.lagged.v1`: a connection that falls behind the event stream gets an `EventsLagged`
 ///   notice where it missed events, then the critical ones among them the bus still keeps
 ///   ([`sealant_telemetry::Subscription`]).
@@ -86,9 +95,11 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `sealantd capabilities --json` prints the whole list without booting: what a daemon that
 /// spools reports.
 pub const SUPPORTS: &[&str] = &[
+    "channel.output-window.v1",
     "dotfiles.user",
     "events.lagged.v1",
     "events.live-ack.v1",
+    "events.mute.v1",
     "events.spool-ack.v1",
     "events.spool-replay.v1",
     "exec.attach-stderr.v1",
@@ -1795,7 +1806,8 @@ impl Runtime {
             | Command::EventsReplaySpooled
             | Command::EventsClaimSpooled { .. }
             | Command::EventsAckSpooled
-            | Command::EventsAckLive { .. } => ControlResponse::error(
+            | Command::EventsAckLive { .. }
+            | Command::EventsMute => ControlResponse::error(
                 rid,
                 ControlError::unknown_command(
                     "streaming command requires a connection-scoped writer".to_owned(),
@@ -1828,6 +1840,15 @@ impl Runtime {
                 CommandResult::SpooledEventsReplayed(SpooledEventsReplayed { events }),
             )
         };
+        // A connection that muted its events reads none: the spool would count them delivered.
+        if conn.events_stopped() {
+            return ControlResponse::error(
+                rid,
+                ControlError::invalid_argument(
+                    "this connection is sent no events (muted, or a dedicated forward)".to_owned(),
+                ),
+            );
+        }
         // Live events wait until the replay is sent: taken before the claim's boundary (the
         // sink below), so none broadcast after it can overtake an older one replayed.
         let _live_wait = tokio::select! {
@@ -1919,6 +1940,35 @@ impl Runtime {
             tracing::info!(events, hold, "replayed spooled events to a client");
         }
         replayed(events)
+    }
+
+    /// `events.mute`: send `conn` no more events. Refused on a connection that asked for the
+    /// spool: what it is sent counts as delivered, so it must read it.
+    async fn mute_events(
+        &self,
+        rid: sealant_protocol::RequestId,
+        conn: &ConnHandle,
+    ) -> ControlResponse {
+        let asked_for_spool = {
+            let closers = conn.closers.lock().await;
+            closers.keys().any(|key| {
+                let key = key.as_str();
+                key == SPOOL_SINK || key == HELD_SPOOL_CLAIM || key.starts_with(LIVE_SINK)
+            })
+        };
+        if asked_for_spool {
+            return ControlResponse::error(
+                rid,
+                ControlError::invalid_argument(
+                    "this connection asked for the spool, so it reads its events".to_owned(),
+                ),
+            );
+        }
+        conn.stop_events();
+        // The forwarder holds this turn while it sends an event, and stops at its next turn: once
+        // this has it, no event goes out after the answer.
+        let _turn = conn.hold_live_events().await;
+        ControlResponse::accepted(rid)
     }
 
     /// The number of the live sink `conn` holds, if it holds one.
@@ -2165,9 +2215,15 @@ impl Runtime {
                 let stderr_channel_id = args.separate_stderr.then(|| self.idgen.channel_id());
                 let session = self.session_mark(&args);
                 let stdin = args.stdin;
-                let mut sink = AttachSink::new(channel_id.clone(), conn.out_tx.clone());
+                let window = args.output_window_bytes;
+                // Told once the process is finished and its `End`s are sent or handed off.
+                let (finished_tx, finished) = tokio::sync::oneshot::channel();
+                let mut sink = AttachSink::new(channel_id.clone(), conn.out_tx.clone())
+                    .with_window(conn.open_output_window(&channel_id, window))
+                    .on_finish(finished_tx);
                 if let Some(stderr) = &stderr_channel_id {
-                    sink = sink.with_stderr(stderr.clone());
+                    sink =
+                        sink.with_stderr(stderr.clone(), conn.open_output_window(stderr, window));
                 }
                 match self.processes.exec_tracked(
                     args,
@@ -2206,6 +2262,19 @@ impl Runtime {
                             );
                             let _ = conn.out_tx.send(ServerMessage::Stream(window)).await;
                         }
+                        // Once the process is finished nothing more comes on its channels but
+                        // their `End`s: forget the stdin feeder's sink (which ends the feeder),
+                        // the closer and the windows then, not when the connection closes.
+                        // Spawned after they are registered, so this never runs before them.
+                        let (owner, ended) = (conn.clone(), channel_id.clone());
+                        let ended_stderr = stderr_channel_id.clone();
+                        tokio::spawn(async move {
+                            let _ = finished.await;
+                            owner.deregister_channel(&ended).await;
+                            if let Some(stderr) = &ended_stderr {
+                                owner.deregister_channel(stderr).await;
+                            }
+                        });
                         ControlResponse::ok_with(
                             rid,
                             CommandResult::ProcessAttached(ProcessAttached {
@@ -2217,7 +2286,13 @@ impl Runtime {
                             }),
                         )
                     }
-                    Err(error) => ControlResponse::error(rid, error),
+                    Err(error) => {
+                        conn.close_output_window(&channel_id);
+                        if let Some(stderr) = &stderr_channel_id {
+                            conn.close_output_window(stderr);
+                        }
+                        ControlResponse::error(rid, error)
+                    }
                 }
             }
 
@@ -2225,6 +2300,7 @@ impl Runtime {
             // replaying the durable journal from a sequence first (reattach + scrollback).
             Command::AttachSession(args) => {
                 let channel_id = self.idgen.channel_id();
+                let window = conn.open_output_window(&channel_id, args.output_window_bytes);
                 let subscribe = tracing::info_span!(
                     "sealantd.session.stream_output",
                     sealantd.replay = args.from_sequence.is_some(),
@@ -2236,6 +2312,7 @@ impl Runtime {
                         channel_id.clone(),
                         conn.out_tx.clone(),
                         args.from_sequence,
+                        window,
                     )
                     .instrument(subscribe)
                     .await
@@ -2262,7 +2339,10 @@ impl Runtime {
                             }),
                         )
                     }
-                    Err(error) => ControlResponse::error(rid, error),
+                    Err(error) => {
+                        conn.close_output_window(&channel_id);
+                        ControlResponse::error(rid, error)
+                    }
                 }
             }
             Command::DetachSession { channel_id } => {
@@ -2308,6 +2388,7 @@ impl Runtime {
                         }
                     },
                 };
+                let window = conn.open_output_window(&channel_id, args.output_window_bytes);
                 let open = self.forwards.open(
                     channel_id.clone(),
                     &args.host,
@@ -2315,6 +2396,7 @@ impl Runtime {
                     args.protocol,
                     owner,
                     conn.out_tx.clone(),
+                    window,
                 );
                 // A closed connection drops the open where it waits (the dial or the binding
                 // check), which closes its socket; nothing has started yet that a closer would
@@ -2357,7 +2439,10 @@ impl Runtime {
                             }),
                         )
                     }
-                    Err(error) => ControlResponse::error(rid, error),
+                    Err(error) => {
+                        conn.close_output_window(&channel_id);
+                        ControlResponse::error(rid, error)
+                    }
                 }
             }
             Command::CloseForward { channel_id } => {
@@ -2378,11 +2463,13 @@ impl Runtime {
                     .cwd
                     .map_or_else(|| self.config.workspace_root.clone(), Into::into);
                 let channel_id = self.idgen.channel_id();
+                let window = conn.open_output_window(&channel_id, args.output_window_bytes);
                 match self.sftp.open(
                     channel_id.clone(),
                     &cwd,
                     as_user.as_ref().map(|(user, env)| (user, env.as_slice())),
                     conn.out_tx.clone(),
+                    window,
                 ) {
                     Ok(inbound) => {
                         conn.register_channel(channel_id.clone(), inbound).await;
@@ -2402,7 +2489,10 @@ impl Runtime {
                             CommandResult::SftpOpened(SftpOpened { channel_id }),
                         )
                     }
-                    Err(error) => ControlResponse::error(rid, error),
+                    Err(error) => {
+                        conn.close_output_window(&channel_id);
+                        ControlResponse::error(rid, error)
+                    }
                 }
             }
             Command::CloseSftp { channel_id } => {
@@ -2419,6 +2509,7 @@ impl Runtime {
                 through_sequence,
                 lost,
             } => self.ack_live(rid, conn, through_sequence.get(), lost).await,
+            Command::EventsMute => self.mute_events(rid, conn).await,
 
             // Unreachable: handle_on_connection only routes the streaming commands here.
             other => ControlResponse::error(
@@ -2504,7 +2595,8 @@ impl ControlService for Runtime {
             | Command::EventsReplaySpooled
             | Command::EventsClaimSpooled { .. }
             | Command::EventsAckSpooled
-            | Command::EventsAckLive { .. } => self.dispatch_streaming(request, conn).await,
+            | Command::EventsAckLive { .. }
+            | Command::EventsMute => self.dispatch_streaming(request, conn).await,
             Command::Exec(args) if args.attach => self.dispatch_streaming(request, conn).await,
             _ => self.dispatch(request).await,
         }
@@ -2547,6 +2639,7 @@ mod tests {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         })
     }
 
@@ -2745,5 +2838,142 @@ mod tests {
             change(&mut rx, &root, "none-running.txt").await,
             (None, Confidence::Observed)
         );
+    }
+
+    /// A connection the test drives by hand, its outbound queue read by a task that keeps every
+    /// stream frame it sees.
+    fn test_conn() -> (ConnHandle, Arc<Mutex<Vec<sealant_protocol::StreamFrame>>>) {
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<ServerMessage>(256);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let seen = frames.clone();
+        tokio::spawn(async move {
+            while let Some(message) = out_rx.recv().await {
+                if let ServerMessage::Stream(frame) = message {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+                }
+            }
+        });
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let conn = ConnHandle {
+            out_tx,
+            channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            closers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shutdown,
+            stop_events: Arc::new(tokio::sync::Notify::new()),
+            closed: tokio_util::sync::CancellationToken::new(),
+            live_events: Arc::new(tokio::sync::Mutex::new(())),
+            windows: Arc::new(Mutex::new(HashMap::new())),
+            events_stopped: Arc::new(AtomicBool::new(false)),
+        };
+        (conn, frames)
+    }
+
+    /// Attached execs with stdin that exit by themselves, the client never closing their input,
+    /// leave nothing behind on their connection: no inbound sink (so no stdin feeder), no closer
+    /// and no output window, long before the connection closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attached_execs_with_stdin_that_exit_leave_nothing_on_their_connection() {
+        const EXECS: usize = 50;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut config = RuntimeConfig::new(new_runtime_id());
+        config.workspace_root = tmp.path().to_path_buf();
+        config.exec_drain_ms = 20;
+        let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(2_000)));
+        runtime.mark_healthy();
+        let (conn, frames) = test_conn();
+        // First prove with a gated exec that a live stdin feeder is registered and then dropped
+        // when the process exits by itself (the client never closing stdin): `/bin/true` below can
+        // exit and clean up before the test locks `conn.channels`.
+        let gate = tmp.path().join("go");
+        let Command::Exec(mut gated_args) = exec("run-gated", "/bin/sh") else {
+            unreachable!()
+        };
+        gated_args.args = vec![
+            "-c".to_owned(),
+            format!("while [ ! -f '{}' ]; do sleep 0.01; done", gate.display()),
+        ];
+        gated_args.stdin = true;
+        gated_args.attach = true;
+        gated_args.separate_stderr = true;
+        gated_args.output_window_bytes = Some(64 * 1024);
+        let gated_req = ControlRequest::new(RequestId::new("r-gated"), Command::Exec(gated_args));
+        let gated = match runtime.handle_on_connection(gated_req, &conn).await.outcome {
+            ResponseOutcome::Ok {
+                result: Some(CommandResult::ProcessAttached(attached)),
+            } => attached,
+            other => panic!("gated exec: {other:?}"),
+        };
+        let gated_feeder = conn
+            .channels
+            .lock()
+            .await
+            .get(&gated.channel_id)
+            .expect("live exec has a stdin feeder")
+            .downgrade();
+        std::fs::write(&gate, b"go").expect("release gate");
+
+        let mut feeders = vec![gated_feeder];
+        let mut channels = vec![gated.channel_id];
+        for i in 0..EXECS {
+            let Command::Exec(mut args) = exec(&format!("run-{i}"), "/bin/true") else {
+                unreachable!()
+            };
+            args.args.clear();
+            args.stdin = true;
+            args.attach = true;
+            args.separate_stderr = true;
+            args.output_window_bytes = Some(64 * 1024);
+            let request = ControlRequest::new(RequestId::new(format!("r{i}")), Command::Exec(args));
+            let attached = match runtime.handle_on_connection(request, &conn).await.outcome {
+                ResponseOutcome::Ok {
+                    result: Some(CommandResult::ProcessAttached(attached)),
+                } => attached,
+                other => panic!("exec: {other:?}"),
+            };
+            // A weak handle on any feeder still registered before `/bin/true` finishes.
+            if let Some(sink) = conn.channels.lock().await.get(&attached.channel_id) {
+                feeders.push(sink.downgrade());
+            }
+            channels.push(attached.channel_id);
+        }
+        let expected_ends = channels.len();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let ended = {
+                    let frames = frames.lock().unwrap_or_else(|e| e.into_inner());
+                    channels
+                        .iter()
+                        .filter(|channel| {
+                            frames.iter().any(|f| {
+                                &f.channel_id == *channel
+                                    && matches!(f.payload, sealant_protocol::StreamPayload::End(_))
+                            })
+                        })
+                        .count()
+                };
+                let left = (
+                    conn.channels.lock().await.len(),
+                    conn.closers.lock().await.len(),
+                    conn.windows.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                );
+                if ended == expected_ends && left == (0, 0, 0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "left behind: {} sinks, {} closers",
+                conn.channels.try_lock().map_or(usize::MAX, |c| c.len()),
+                conn.closers.try_lock().map_or(usize::MAX, |c| c.len()),
+            )
+        });
+        assert!(
+            feeders.iter().all(|feeder| feeder.upgrade().is_none()),
+            "every stdin feeder's sink is dropped"
+        );
+        assert!(!conn.closed.is_cancelled(), "the connection is still open");
     }
 }

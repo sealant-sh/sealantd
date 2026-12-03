@@ -231,6 +231,7 @@ impl Client {
                 protocol: ForwardProtocol::Tcp,
                 dedicated: false,
                 owner_session_id: owner.cloned(),
+                output_window_bytes: None,
             }))
             .await;
         match response.outcome {
@@ -414,6 +415,7 @@ async fn a_bound_forward_reaches_tcp_on_loopback_only() {
                 protocol,
                 dedicated: false,
                 owner_session_id: Some(owner.clone()),
+                output_window_bytes: None,
             }))
             .await;
         let ResponseOutcome::Error { error } = response.outcome else {
@@ -449,6 +451,7 @@ async fn a_forward_with_only_an_execution_id_opens_unbound() {
             protocol: ForwardProtocol::Tcp,
             dedicated: false,
             owner_session_id: None,
+            output_window_bytes: None,
         }))
         .await;
     let ResponseOutcome::Ok {
@@ -498,6 +501,7 @@ impl Client {
                 background: false,
                 capture: None,
                 graceful_signal: None,
+                output_window_bytes: None,
             }))
             .await;
         assert!(response.is_ok(), "exec accepted: {response:?}");
@@ -670,6 +674,7 @@ async fn a_bound_forward_ends_when_its_leader_exits_though_an_attached_client_st
             session_id: session.clone(),
             mode: AttachMode::Interactive,
             from_sequence: None,
+            output_window_bytes: None,
         }))
         .await;
     assert!(attached.is_ok(), "attached: {attached:?}");

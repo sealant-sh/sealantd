@@ -101,6 +101,7 @@ pub(crate) async fn apply<R: FnOnce() + Send + 'static>(
                 capture: None,
                 graceful_signal: None,
                 user: Some(run_as.name.clone()),
+                output_window_bytes: None,
             },
             Some(request_id),
             None,

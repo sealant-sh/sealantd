@@ -1027,6 +1027,7 @@ async fn run_lifecycle_step(
         background: false,
         capture: Some(CapturePolicy::default()),
         graceful_signal: None,
+        output_window_bytes: None,
     };
     let program = args.executable.clone();
     let arg_count = args.args.len();
@@ -1119,6 +1120,7 @@ fn launch_harness(runtime: &Arc<Runtime>, config: &BootConfig) -> Result<Process
         background: false,
         capture: Some(CapturePolicy::default()),
         graceful_signal: None,
+        output_window_bytes: None,
     };
     let accepted = runtime
         .spawn_managed(exec_args)

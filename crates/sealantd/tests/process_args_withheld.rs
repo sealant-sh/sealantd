@@ -179,6 +179,7 @@ async fn exec_and_session_publish_counts_never_argument_text() {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         }),
     )
     .await;
@@ -291,6 +292,7 @@ async fn an_older_daemons_spooled_arguments_are_scrubbed_on_start() {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         }),
     )
     .await;

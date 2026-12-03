@@ -31,6 +31,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use sealant_runtime_core::OutputWindow;
+
 use crate::owner::{Connection, LiveProcFs, Owner, refusal_error, verify};
 
 /// Read-buffer size for the socket→gateway pump (raw conduit; not a recorded stream).
@@ -264,12 +266,18 @@ impl ForwardRuntime {
     /// With an `owner`, the forward opens only once the session's processes, and no other, hold
     /// the connection's far end ([`crate::owner`]); no byte crosses before. The dial and the check
     /// share one [`CONNECT_DEADLINE`]. The forward ends, with an `End` whose error is
-    /// `owner-exited`, when the session's leader exits.
+    /// `owner-exited`, when the session's leader exits. With a `window`
+    /// (`channel.output-window.v1`), what the target sends waits for the client's credits before
+    /// each frame.
     ///
     /// # Errors
     /// Returns the [`dial`] error, as a [`ControlError`], when the TCP connect fails, an
     /// invalid-argument error for a bound UDP forward, and the refusal when the binding is
     /// refused ([`crate::owner::refusal_error`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a forward's target, binding and channel are each its own"
+    )]
     pub async fn open(
         &self,
         channel_id: ChannelId,
@@ -278,6 +286,7 @@ impl ForwardRuntime {
         protocol: ForwardProtocol,
         owner: Option<ForwardOwner>,
         out_tx: mpsc::Sender<ServerMessage>,
+        window: Option<Arc<OutputWindow>>,
     ) -> Result<OpenForward, ControlError> {
         if protocol == ForwardProtocol::Udp {
             if owner.is_some() {
@@ -285,7 +294,7 @@ impl ForwardRuntime {
                     "a bound forward is TCP only".to_owned(),
                 ));
             }
-            return self.open_udp(channel_id, host, port, out_tx).await;
+            return self.open_udp(channel_id, host, port, out_tx, window).await;
         }
         let deadline = Instant::now() + CONNECT_DEADLINE;
         let stream = match &owner {
@@ -345,7 +354,8 @@ impl ForwardRuntime {
         let registry = self.inner.clone();
         let socket_to_gateway = tokio::spawn(async move {
             let end =
-                pump_socket_to_gateway(read_half, s2g_channel.clone(), out_tx, owner_exit).await;
+                pump_socket_to_gateway(read_half, s2g_channel.clone(), out_tx, owner_exit, window)
+                    .await;
             let _ = ended_tx.send(());
             if matches!(end, PumpEnd::Eof) {
                 let _ = tokio::time::timeout(FLUSH_AFTER_END, wrote).await;
@@ -384,6 +394,7 @@ impl ForwardRuntime {
         host: &str,
         port: u16,
         out_tx: mpsc::Sender<ServerMessage>,
+        window: Option<Arc<OutputWindow>>,
     ) -> Result<OpenForward, ControlError> {
         let socket = UdpSocket::bind(("0.0.0.0", 0)).await.map_err(|e| {
             ControlError::new(
@@ -415,6 +426,11 @@ impl ForwardRuntime {
             loop {
                 match s2g_socket.recv(&mut buf).await {
                     Ok(n) => {
+                        if let Some(window) = &window
+                            && window.spend(n).await.is_err()
+                        {
+                            return;
+                        }
                         let frame = StreamFrame::data(s2g_channel.clone(), seq, &buf[..n]);
                         seq = seq.wrapping_add(1);
                         if s2g_out.send(ServerMessage::Stream(frame)).await.is_err() {
@@ -552,6 +568,7 @@ async fn pump_socket_to_gateway(
     channel_id: ChannelId,
     out_tx: mpsc::Sender<ServerMessage>,
     mut owner_exit: Option<watch::Receiver<bool>>,
+    window: Option<Arc<OutputWindow>>,
 ) -> PumpEnd {
     let mut buf = vec![0u8; READ_BUF];
     let mut seq: u64 = 0;
@@ -566,6 +583,16 @@ async fn pump_socket_to_gateway(
             Ok(n) => n,
             Err(e) => break PumpEnd::ReadFailed(e),
         };
+        if let Some(window) = &window {
+            let spent = tokio::select! {
+                biased;
+                () = owner_gone(&mut owner_exit) => break PumpEnd::OwnerExited,
+                spent = window.spend(n) => spent,
+            };
+            if spent.is_err() {
+                return PumpEnd::Disconnected;
+            }
+        }
         let frame = StreamFrame::data(channel_id.clone(), seq, &buf[..n]);
         seq = seq.wrapping_add(1);
         let sent = tokio::select! {
@@ -635,6 +662,7 @@ mod tests {
                 ForwardProtocol::Tcp,
                 None,
                 out_tx,
+                None,
             )
             .await
             .expect("open forward")
@@ -718,6 +746,7 @@ mod tests {
                 ForwardProtocol::Tcp,
                 None,
                 out_tx,
+                None,
             )
             .await
             .expect("open forward")
@@ -757,6 +786,7 @@ mod tests {
                 ForwardProtocol::Tcp,
                 None,
                 out_tx,
+                None,
             )
             .await
             .expect("open forward");
@@ -818,6 +848,7 @@ mod tests {
                 ForwardProtocol::Udp,
                 None,
                 out_tx,
+                None,
             )
             .await
             .expect("open udp forward")
@@ -895,6 +926,7 @@ mod tests {
                 ForwardProtocol::Tcp,
                 None,
                 out_tx,
+                None,
             )
             .await
             .expect_err("nothing listens on a bound port");

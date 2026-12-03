@@ -1990,6 +1990,7 @@ dependencies = [
  "rustls-pki-types",
  "sealant-observability",
  "sealant-protocol",
+ "sealant-runtime-core",
  "serde_json",
  "socket2",
  "tempfile",
@@ -2143,6 +2144,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -2257,6 +2259,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "walkdir",

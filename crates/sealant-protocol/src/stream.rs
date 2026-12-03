@@ -36,8 +36,10 @@ pub enum StreamPayload {
         /// The raw bytes (base64 on the JSON debug view).
         data: Base64Bytes,
     },
-    /// A flow-control credit. Unused: sealantd never sends one and ignores one it receives (its
-    /// bounded queues are the flow control). Kept so a peer that sends one still decodes.
+    /// A flow-control credit for one direction of a channel that opted into credits: sealantd
+    /// grants them for an attached exec's stdin (`exec.attach-stdin-window.v1`), and a client
+    /// grants them for a channel opened with an output window (`channel.output-window.v1`). One
+    /// sent on any other channel is ignored.
     WindowUpdate {
         /// Additional bytes the peer is willing to receive.
         credits: u64,

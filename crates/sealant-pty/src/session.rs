@@ -30,6 +30,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use sealant_runtime_core::OutputWindow;
+
 use crate::journal::SessionJournal;
 use crate::pipe::{self, PipeChild};
 use crate::pty::{self, PtyChild};
@@ -728,7 +730,9 @@ impl SessionRuntime {
     /// Each subscription reads the journal in sequence, replaying retained history when requested
     /// and then following live appends. Its awaited outbound sends backpressure only that
     /// subscription, never the PTY reader or another attachment. A subscriber that falls behind
-    /// the retained journal ends with an error instead of silently dropping output.
+    /// the retained journal ends with an error instead of silently dropping output. With a
+    /// `window` (`channel.output-window.v1`), the subscription also waits for its client's
+    /// credits before each frame; the PTY and the journal never do.
     ///
     /// Returns where the subscription starts in the journal, and what the journal held then.
     ///
@@ -740,6 +744,7 @@ impl SessionRuntime {
         channel_id: ChannelId,
         out_tx: mpsc::Sender<ServerMessage>,
         from_sequence: Option<u64>,
+        window: Option<Arc<OutputWindow>>,
     ) -> Result<AttachCursor, ControlError> {
         let entry = self
             .registry
@@ -768,7 +773,7 @@ impl SessionRuntime {
                 biased;
                 _ = &mut cancelled => {}
                 _ = out_tx.closed() => {}
-                () = follow_journal(&entry, &channel_id, &out_tx, cursor, changed) => {}
+                () = follow_journal(&entry, &channel_id, &out_tx, window.as_deref(), cursor, changed) => {}
             }
             drop(cancelled);
             let mut attached = entry.attached.lock().unwrap_or_else(|e| e.into_inner());
@@ -1304,6 +1309,7 @@ async fn follow_journal(
     entry: &SessionEntry,
     channel_id: &ChannelId,
     out_tx: &mpsc::Sender<ServerMessage>,
+    window: Option<&OutputWindow>,
     mut cursor: u64,
     mut changed: watch::Receiver<Option<String>>,
 ) {
@@ -1342,6 +1348,13 @@ async fn follow_journal(
             continue;
         }
         for chunk in chunks {
+            // Only this subscription waits for its client's credits. A wait long enough for the
+            // journal to rotate past `cursor` ends it with the error above on its next read.
+            if let Some(window) = window
+                && window.spend(chunk.data.as_slice().len()).await.is_err()
+            {
+                return;
+            }
             let frame =
                 StreamFrame::data(channel_id.clone(), chunk.sequence, chunk.data.as_slice());
             if out_tx.send(ServerMessage::Stream(frame)).await.is_err() {
@@ -1709,7 +1722,7 @@ mod tests {
                 24,
             ))
             .expect("open");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
 
@@ -1739,7 +1752,7 @@ mod tests {
                 24,
             ))
             .expect("open");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
 
@@ -1779,7 +1792,7 @@ mod tests {
         // (sealantd#183).
         let group = GroupGuard { pgid: opened.pid };
         let entry = rt.registry.get(&opened.session_id).expect("the session");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
         let end = tokio::spawn(async move {
@@ -2043,6 +2056,7 @@ mod tests {
                     capture: None,
                     graceful_signal: None,
                     user: None,
+                    output_window_bytes: None,
                 },
                 None,
                 None,
@@ -2145,7 +2159,7 @@ mod tests {
         let opened = rt
             .open(session_args(&["-c", script], 80, 24))
             .expect("open");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
 
@@ -2202,7 +2216,7 @@ mod tests {
         let opened = rt
             .open(session_args(&["-c", "exit 7"], 80, 24))
             .expect("open");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
         let (_bytes, exit) = attach_output_until_end(&mut out_rx, &channel).await;
@@ -2219,7 +2233,7 @@ mod tests {
         let opened = rt
             .open(session_args(&["-c", "printf 'PARALLEL\\n'"], 80, 24))
             .expect("open");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
 
@@ -2271,10 +2285,10 @@ mod tests {
         let _group = GroupGuard { pgid: opened.pid };
         let (a_tx, mut a_rx) = mpsc::channel(16);
         let (b_tx, mut b_rx) = mpsc::channel(16);
-        rt.attach(&opened.session_id, ChannelId::new("a"), a_tx, Some(0))
+        rt.attach(&opened.session_id, ChannelId::new("a"), a_tx, Some(0), None)
             .await
             .expect("attach A");
-        rt.attach(&opened.session_id, ChannelId::new("b"), b_tx, Some(0))
+        rt.attach(&opened.session_id, ChannelId::new("b"), b_tx, Some(0), None)
             .await
             .expect("attach B");
         rt.write_input(&opened.session_id, b"BOTH_LIVE\n")
@@ -2297,10 +2311,10 @@ mod tests {
             let (b_tx, mut b_rx) = mpsc::channel(16);
             let a = ChannelId::new("a");
             let b = ChannelId::new("b");
-            rt.attach(&opened.session_id, a.clone(), a_tx, Some(0))
+            rt.attach(&opened.session_id, a.clone(), a_tx, Some(0), None)
                 .await
                 .expect("attach A");
-            rt.attach(&opened.session_id, b.clone(), b_tx, Some(0))
+            rt.attach(&opened.session_id, b.clone(), b_tx, Some(0), None)
                 .await
                 .expect("attach B");
             rt.detach(if detach_latest { &b } else { &a });
@@ -2321,16 +2335,22 @@ mod tests {
         let opened = echo_session(&rt);
         let _group = GroupGuard { pgid: opened.pid };
         let (a_tx, mut a_rx) = mpsc::channel(16);
-        rt.attach(&opened.session_id, ChannelId::new("laptop"), a_tx, Some(0))
-            .await
-            .expect("attach laptop");
+        rt.attach(
+            &opened.session_id,
+            ChannelId::new("laptop"),
+            a_tx,
+            Some(0),
+            None,
+        )
+        .await
+        .expect("attach laptop");
         rt.write_input(&opened.session_id, b"BEFORE_WEB\n")
             .await
             .expect("input");
         assert!(attachment_contains(&mut a_rx, "BEFORE_WEB").await);
         let (b_tx, mut b_rx) = mpsc::channel(16);
         let web = ChannelId::new("web");
-        rt.attach(&opened.session_id, web.clone(), b_tx, Some(0))
+        rt.attach(&opened.session_id, web.clone(), b_tx, Some(0), None)
             .await
             .expect("attach web");
         assert!(
@@ -2365,10 +2385,10 @@ mod tests {
         let b = ChannelId::new("slow");
         let (a_tx, mut a_rx) = mpsc::channel(8);
         let (b_tx, mut b_rx) = mpsc::channel(1);
-        rt.attach(&opened.session_id, a.clone(), a_tx, Some(0))
+        rt.attach(&opened.session_id, a.clone(), a_tx, Some(0), None)
             .await
             .expect("attach fast terminal");
-        rt.attach(&opened.session_id, b.clone(), b_tx, Some(0))
+        rt.attach(&opened.session_id, b.clone(), b_tx, Some(0), None)
             .await
             .expect("attach blocked terminal");
         rt.write_input(&opened.session_id, b"start\n")
@@ -2411,9 +2431,15 @@ mod tests {
             .expect("open");
         let _group = GroupGuard { pgid: opened.pid };
         let (tx, mut rx) = mpsc::channel(1);
-        rt.attach(&opened.session_id, ChannelId::new("slow"), tx, Some(0))
-            .await
-            .expect("attach");
+        rt.attach(
+            &opened.session_id,
+            ChannelId::new("slow"),
+            tx,
+            Some(0),
+            None,
+        )
+        .await
+        .expect("attach");
         rt.write_input(&opened.session_id, b"start\n")
             .await
             .expect("start");
@@ -2482,7 +2508,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tokio::time::timeout(
             Duration::from_secs(1),
-            rt.attach(&opened.session_id, channel.clone(), tx, Some(0)),
+            rt.attach(&opened.session_id, channel.clone(), tx, Some(0), None),
         )
         .await
         .expect("attach must not wait for a blocked replay")
@@ -2512,7 +2538,7 @@ mod tests {
         let opened = rt
             .open(session_args(&["-c", "sleep 30"], 80, 24))
             .expect("open");
-        rt.attach(&opened.session_id, channel.clone(), out_tx, None)
+        rt.attach(&opened.session_id, channel.clone(), out_tx, None, None)
             .await
             .expect("attach");
         rt.detach(&channel);
@@ -2598,7 +2624,7 @@ mod tests {
 
         // First client: live attach, produce a marker, then die (drop the receiver).
         let (tx1, rx1) = mpsc::channel::<ServerMessage>(64);
-        rt.attach(&opened.session_id, ChannelId::new("c1"), tx1, None)
+        rt.attach(&opened.session_id, ChannelId::new("c1"), tx1, None, None)
             .await
             .expect("attach 1");
         rt.write_input(&opened.session_id, b"echo FIRST_MARKER\n")
@@ -2621,7 +2647,7 @@ mod tests {
 
         // Reattach with full replay; then produce live output on the same channel.
         let (tx2, mut rx2) = mpsc::channel::<ServerMessage>(64);
-        rt.attach(&opened.session_id, ChannelId::new("c2"), tx2, Some(0))
+        rt.attach(&opened.session_id, ChannelId::new("c2"), tx2, Some(0), None)
             .await
             .expect("reattach");
         rt.write_input(&opened.session_id, b"echo THIRD_MARKER\n")
@@ -2927,6 +2953,7 @@ mod tests {
             ChannelId::new("chan_keys"),
             out_tx,
             Some(0),
+            None,
         )
         .await
         .expect("attach");
@@ -3118,6 +3145,7 @@ mod tests {
             ChannelId::new("chan_stalled"),
             out_tx,
             Some(0),
+            None,
         )
         .await
         .expect("attach");
@@ -3222,7 +3250,7 @@ mod tests {
             .expect("open pipe session");
         let (tx, mut out_rx) = mpsc::channel(64);
         let channel = ChannelId::new("chan_pipe_1");
-        rt.attach(&opened.session_id, channel.clone(), tx, Some(0))
+        rt.attach(&opened.session_id, channel.clone(), tx, Some(0), None)
             .await
             .expect("attach");
         let (out, exit_code) = attach_output_until_end(&mut out_rx, &channel).await;
@@ -3341,7 +3369,7 @@ mod tests {
 
         let (tx, mut out_rx) = mpsc::channel(64);
         let channel = ChannelId::new("chan_pipe_2");
-        rt.attach(&opened.session_id, channel.clone(), tx, Some(0))
+        rt.attach(&opened.session_id, channel.clone(), tx, Some(0), None)
             .await
             .expect("attach");
         rt.write_input(&opened.session_id, b"two\n")
