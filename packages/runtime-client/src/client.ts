@@ -223,6 +223,11 @@ export interface ExecOptions {
   executionId?: string;
   sessionId?: string;
   cwd?: string;
+  /** Environment overlay entries, recorded as given (secrets go in {@link secretEnv}). */
+  env?: Array<{ key: string; value: string }>;
+  /** Run as this user, a login name or a decimal uid (a daemon whose capabilities name
+   * `exec.user`; an older one ignores it). */
+  user?: string;
   stdin?: boolean;
   timeoutMillis?: number;
   background?: boolean;
@@ -716,7 +721,8 @@ export class SealantClient {
    * it and writes mux back out. Low-level: the high-level openers ({@link SealantClient.attachSession},
    * {@link SealantClient.openForward}, {@link SealantClient.openSftp}, {@link SealantClient.execAttached})
    * call this with the daemon-allocated id from their result. A multiplexing consumer (the gateway)
-   * can also call it directly when it already holds a channel id.
+   * can also call it directly when it already holds a channel id. A channel opened here has no
+   * output window: for a paced exec, call {@link SealantClient.execAttached} instead.
    */
   openChannel(channelId: string): Channel {
     return this.#openChannel(channelId, undefined);
@@ -909,6 +915,8 @@ export class SealantClient {
           executionId: options.executionId,
           sessionId: options.sessionId,
           cwd: options.cwd,
+          env: options.env ?? [],
+          user: options.user,
           stdin: options.stdin ?? false,
           // 64-bit wire fields are bigint in protobuf-es.
           timeoutMillis:
@@ -1209,6 +1217,8 @@ export class SealantClient {
             executionId: options.executionId,
             sessionId: options.sessionId,
             cwd: options.cwd,
+            env: options.env ?? [],
+            user: options.user,
             stdin,
             timeoutMillis:
               options.timeoutMillis === undefined ? undefined : BigInt(options.timeoutMillis),
