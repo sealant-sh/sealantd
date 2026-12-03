@@ -2881,8 +2881,39 @@ mod tests {
         let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(2_000)));
         runtime.mark_healthy();
         let (conn, frames) = test_conn();
-        let mut feeders = Vec::new();
-        let mut channels = Vec::new();
+        // First prove with a gated exec that a live stdin feeder is registered and then dropped
+        // when the process exits by itself (the client never closing stdin): `/bin/true` below can
+        // exit and clean up before the test locks `conn.channels`.
+        let gate = tmp.path().join("go");
+        let Command::Exec(mut gated_args) = exec("run-gated", "/bin/sh") else {
+            unreachable!()
+        };
+        gated_args.args = vec![
+            "-c".to_owned(),
+            format!("while [ ! -f '{}' ]; do sleep 0.01; done", gate.display()),
+        ];
+        gated_args.stdin = true;
+        gated_args.attach = true;
+        gated_args.separate_stderr = true;
+        gated_args.output_window_bytes = Some(64 * 1024);
+        let gated_req = ControlRequest::new(RequestId::new("r-gated"), Command::Exec(gated_args));
+        let gated = match runtime.handle_on_connection(gated_req, &conn).await.outcome {
+            ResponseOutcome::Ok {
+                result: Some(CommandResult::ProcessAttached(attached)),
+            } => attached,
+            other => panic!("gated exec: {other:?}"),
+        };
+        let gated_feeder = conn
+            .channels
+            .lock()
+            .await
+            .get(&gated.channel_id)
+            .expect("live exec has a stdin feeder")
+            .downgrade();
+        std::fs::write(&gate, b"go").expect("release gate");
+
+        let mut feeders = vec![gated_feeder];
+        let mut channels = vec![gated.channel_id];
         for i in 0..EXECS {
             let Command::Exec(mut args) = exec(&format!("run-{i}"), "/bin/true") else {
                 unreachable!()
@@ -2899,13 +2930,13 @@ mod tests {
                 } => attached,
                 other => panic!("exec: {other:?}"),
             };
-            // A weak handle on the stdin feeder's sink: once no strong one is left, the feeder's
-            // next receive ends it.
+            // A weak handle on any feeder still registered before `/bin/true` finishes.
             if let Some(sink) = conn.channels.lock().await.get(&attached.channel_id) {
                 feeders.push(sink.downgrade());
             }
             channels.push(attached.channel_id);
         }
+        let expected_ends = channels.len();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let ended = {
@@ -2925,7 +2956,7 @@ mod tests {
                     conn.closers.lock().await.len(),
                     conn.windows.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 );
-                if ended == EXECS && left == (0, 0, 0) {
+                if ended == expected_ends && left == (0, 0, 0) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2939,7 +2970,6 @@ mod tests {
                 conn.closers.try_lock().map_or(usize::MAX, |c| c.len()),
             )
         });
-        assert_eq!(feeders.len(), EXECS, "each exec had a stdin feeder");
         assert!(
             feeders.iter().all(|feeder| feeder.upgrade().is_none()),
             "every stdin feeder's sink is dropped"
