@@ -200,6 +200,15 @@ export interface OpenSessionOptions {
    * `resizePty` is rejected. `cols`/`rows` are ignored in pipe mode.
    */
   mode?: SessionMode;
+  /**
+   * Pace a PTY session's output by its slowest attachment, for a session one reader owns, such
+   * as an SSH terminal: sealantd stops reading the terminal while that attachment is a bounded
+   * amount behind, so the command waits in its writes and the attachment never falls behind the
+   * journal. Output written before the first attach waits for it. Leave it off for a shared
+   * session, or one viewer holds up the rest. Refused for `PIPE`. Needs a daemon that names
+   * {@link SESSION_PACE_OUTPUT_CAPABILITY}; an older one ignores it.
+   */
+  paceOutput?: boolean;
 }
 
 /** Options for {@link SealantClient.attachSession}. */
@@ -392,6 +401,9 @@ export const CHANNEL_OUTPUT_WINDOW_CAPABILITY = "channel.output-window.v1";
 
 /** The capability a daemon names when it takes `events.mute` ({@link SealantClient.muteEvents}). */
 export const EVENTS_MUTE_CAPABILITY = "events.mute.v1";
+
+/** The capability a daemon names when it takes {@link OpenSessionOptions.paceOutput}. */
+export const SESSION_PACE_OUTPUT_CAPABILITY = "session.pace-output.v1";
 
 /** The largest output window the wire carries (a `uint32`). */
 const MAX_OUTPUT_WINDOW_BYTES = 2 ** 32 - 1;
@@ -1003,6 +1015,7 @@ export class SealantClient {
             executionId: options.executionId,
             mode: options.mode ?? SessionMode.PTY,
             secretEnv: options.secretEnv ?? [],
+            paceOutput: options.paceOutput ?? false,
           },
         }),
       ),

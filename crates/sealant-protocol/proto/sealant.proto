@@ -404,6 +404,12 @@ message OpenSessionArgs {
   // Run the leader as this user: a login name or a decimal uid.
   optional string user = 10;
   repeated SecretEnvVar secret_env = 11;
+  // A PTY session for one reader (`session.pace-output.v1`): the daemon stops reading the
+  // terminal while the slowest attachment is a bounded amount behind, so the leader waits in its
+  // writes instead of the journal passing that attachment. Before the first attach the hold is
+  // at the journal's start; it lifts once every attachment has gone, the session is closed or
+  // its leader exits. Refused for a pipe session. A daemon without the capability ignores it.
+  bool pace_output = 12;
 }
 
 message RuntimeGracefulShutdownArgs { optional uint64 grace_millis = 1; }

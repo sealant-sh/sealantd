@@ -166,6 +166,7 @@ async fn a_boot_secret_split_across_writes_never_reaches_the_spool_or_a_journal(
         &mut client,
         "session",
         Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: None,
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),

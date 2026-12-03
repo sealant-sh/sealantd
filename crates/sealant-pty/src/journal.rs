@@ -211,6 +211,29 @@ impl SessionJournal {
         self.current.end_seq()
     }
 
+    /// The most bytes a segment holds before the journal rotates.
+    #[must_use]
+    pub fn segment_limit(&self) -> u64 {
+        self.segment_limit
+    }
+
+    /// The journal bytes, record framing included, from `seq` to the end: 0 at or past the end,
+    /// `None` once `seq` is no longer retained.
+    #[must_use]
+    pub fn bytes_since(&self, seq: u64) -> Option<u64> {
+        if seq >= self.next_seq() {
+            return Some(0);
+        }
+        let tail = |segment: &Segment| {
+            let index = usize::try_from(seq.checked_sub(segment.first_seq)?).ok()?;
+            Some(segment.bytes - segment.offsets.get(index)?)
+        };
+        if seq >= self.current.first_seq {
+            return tail(&self.current);
+        }
+        Some(tail(self.previous.as_ref()?)? + self.current.bytes)
+    }
+
     /// Read records from `from` (clamped to [`SessionJournal::first_seq`]) until `max_bytes` of
     /// payload or the journal end. Returns the records in order.
     #[must_use]
@@ -338,6 +361,24 @@ mod tests {
         for w in chunks.windows(2) {
             assert_eq!(w[1].sequence, w[0].sequence + 1, "gap in retained tail");
         }
+    }
+
+    #[test]
+    fn bytes_since_counts_framed_records_to_the_end_across_rotation() {
+        let (_dir, mut j) = journal(1);
+        let payload = masked(&vec![b'x'; 40 * 1024]);
+        let record = record_len(payload.recorded().len());
+        assert_eq!(j.bytes_since(0), Some(0));
+        for _ in 0..3 {
+            j.append(&payload).expect("append");
+        }
+        // One 40 KiB record per 64 KiB segment: records 1 and 2 are retained, record 0 is not.
+        assert_eq!(j.first_seq(), 1);
+        assert_eq!(j.bytes_since(0), None);
+        assert_eq!(j.bytes_since(1), Some(2 * record));
+        assert_eq!(j.bytes_since(2), Some(record));
+        assert_eq!(j.bytes_since(3), Some(0));
+        assert_eq!(j.bytes_since(9), Some(0));
     }
 
     #[test]

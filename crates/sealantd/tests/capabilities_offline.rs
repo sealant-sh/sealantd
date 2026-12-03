@@ -33,7 +33,7 @@ async fn the_offline_report_is_the_booted_one() {
             "{{\"schemaVersion\":{},\"daemonVersion\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\
              \"supports\":[\"channel.output-window.v1\",\"dotfiles.user\",\"events.lagged.v1\",\"events.live-ack.v1\",\
              \"events.mute.v1\",\"events.spool-ack.v1\",\"events.spool-replay.v1\",\"exec.attach-stderr.v1\",\"exec.attach-stdin-window.v1\",\"exec.attach-stdin.v1\",\"exec.user\",\"forward.owner\",\"process.secret-env.v1\",\"restore.owner_map\",\
-             \"sftp.user\"]}}\n",
+             \"session.pace-output.v1\",\"sftp.user\"]}}\n",
             sealant_protocol::SCHEMA_VERSION,
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
@@ -96,6 +96,7 @@ async fn the_offline_report_is_the_booted_one() {
         "forward.owner",
         "process.secret-env.v1",
         "restore.owner_map",
+        "session.pace-output.v1",
         "sftp.user",
     ] {
         assert!(supports.iter().any(|s| s == name), "{name} missing");

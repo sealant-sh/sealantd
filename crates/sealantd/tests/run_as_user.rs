@@ -535,6 +535,7 @@ async fn a_session_runs_as_the_user_it_names() {
         };
         ok(client
             .request(Command::OpenSession(OpenSessionArgs {
+                pace_output: false,
                 user: Some(BOB.to_owned()),
                 execution_id: None,
                 shell: Some("/bin/sh".to_owned()),
@@ -581,6 +582,7 @@ async fn a_secret_env_reaches_a_person_s_processes_and_is_recorded_masked() {
     }
     for (name, mode) in [("pipe", SessionMode::Pipe), ("pty", SessionMode::Pty)] {
         let open = Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(BOB.to_owned()),
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -618,6 +620,7 @@ async fn refused_everywhere(client: &mut Client, user: &str, out: &Path) -> Vec<
     let mut commands = vec![Command::Exec(exec(script.clone(), Some(user)))];
     for mode in [SessionMode::Pipe, SessionMode::Pty] {
         commands.push(Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(user.to_owned()),
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -683,6 +686,7 @@ async fn runs_everywhere(client: &mut Client, user: &str, uid: u32, dir: &Path) 
     let session = dir.join(format!("{user}-session"));
     ok(client
         .request(Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(user.to_owned()),
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -805,6 +809,7 @@ async fn without_an_owner_map_only_mend_s_reserved_range_runs() {
     let session = dir.path().join("dan-session");
     ok(client
         .request(Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(DAN_UID.to_string()),
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -2189,6 +2194,7 @@ async fn a_person_s_process_inherits_no_token_and_no_daemon_key() {
     let person = wait_for(&dir.path().join("person"));
     ok(client
         .request(Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(BOB.to_owned()),
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -2592,6 +2598,7 @@ async fn the_image_s_person_environment_reaches_every_person_s_process_and_not_r
     ok(client.request(Command::Exec(args)).await);
     ok(client
         .request(Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(BOB.to_owned()),
             execution_id: None,
             shell: Some("/bin/sh".to_owned()),
@@ -3010,6 +3017,7 @@ async fn bound_to_bob() {
                   while True:\n    held.append(s.accept()[0])\n";
     let Some(CommandResult::SessionOpened(opened)) = ok(client
         .request(Command::OpenSession(OpenSessionArgs {
+            pace_output: false,
             user: Some(BOB.to_owned()),
             execution_id: None,
             shell: Some(python.to_owned()),
