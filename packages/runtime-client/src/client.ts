@@ -62,6 +62,7 @@ import {
 export {
   Channel,
   ChannelOverflowError,
+  CHANNEL_FRAME_COST,
   DEFAULT_MAX_CHANNEL_INBOUND_BYTES,
 } from "./channel.js";
 export type { ChannelTransport, ChannelClose, ChannelFrame, ChannelOptions } from "./channel.js";
@@ -95,6 +96,13 @@ export const DEFAULT_MAX_QUEUED_EVENT_BYTES = 16 * 1024 * 1024;
  * never checked.
  */
 export const DEFAULT_LIVENESS_INTERVAL_MS = 30 * 1000;
+
+/**
+ * How long the client keeps the connection paused for a spool claim's events while nobody takes
+ * one off its queue: 30 seconds. Past it the client reads on, as it does when no claim runs, and
+ * drops what the queue cannot hold.
+ */
+const CLAIM_PAUSE_STALL_MS = 30 * 1000;
 
 /** How long a request waits for its answer, by default: 10 minutes. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
@@ -216,6 +224,13 @@ export interface ExecOptions {
   timeoutMillis?: number;
   background?: boolean;
   /**
+   * For {@link SealantClient.execAttached}: stream stderr on a channel of its own
+   * (`stderrChannel`) instead of mixing it into the output channel. A daemon whose capabilities
+   * lack {@link EXEC_ATTACH_STDERR_CAPABILITY} ignores it and mixes them, and `stderrChannel` is
+   * then absent.
+   */
+  separateStderr?: boolean;
+  /**
    * Variables for this process only, each value masked in everything the daemon records of it.
    * Sent only to a daemon that names {@link SECRET_ENV_CAPABILITY} on this connection (an older
    * one would ignore the field): otherwise the call throws and nothing is sent. {@link
@@ -238,7 +253,9 @@ export interface ClientOptions {
    * The most events {@link SealantClient.events} holds unread (default
    * {@link DEFAULT_MAX_QUEUED_EVENTS}). The client reads the connection whether or not anyone
    * iterates the events, so past this it drops the newest and the iterator throws
-   * {@link EventsLaggedError} where they were dropped.
+   * {@link EventsLaggedError} where they were dropped. While a spool claim or replay waits for
+   * its answer, the client instead pauses the connection once half of this is unread, so the
+   * backlog it sends reaches a slow reader whole.
    */
   maxQueuedEvents?: number;
   /**
@@ -316,6 +333,16 @@ export interface ClaimSpooledOptions extends RequestOptions {
 /** The capability a daemon names when an attached exec with `stdin` reads it from its channel. */
 export const EXEC_ATTACH_STDIN_CAPABILITY = "exec.attach-stdin.v1";
 
+/**
+ * The capability a daemon names when it paces an attached exec's stdin with credits: the
+ * channel's `write` returns `false` past them and `drained()` waits for more, and the process is
+ * never closed for leaving its input unread. The channel switches to credits by itself.
+ */
+export const EXEC_ATTACH_STDIN_WINDOW_CAPABILITY = "exec.attach-stdin-window.v1";
+
+/** The capability a daemon names when it takes {@link ExecOptions.separateStderr}. */
+export const EXEC_ATTACH_STDERR_CAPABILITY = "exec.attach-stderr.v1";
+
 /** A connected, typed control client for one sealantd instance. */
 export class SealantClient {
   #stream: Duplex;
@@ -364,6 +391,16 @@ export class SealantClient {
   #lost: Error | undefined;
   /** sealantd's capabilities, asked once. */
   #capabilities: Promise<Capabilities> | undefined;
+  /** Spool claims and replays waiting for their answer. While one does, the events it sends are
+   * paced by pausing the connection ({@link SealantClient.#applyEventPressure}). */
+  #claims = 0;
+  /** The connection is paused for a claim's events. */
+  #paused = false;
+  /** Fires when nobody took an event off the queue for {@link CLAIM_PAUSE_STALL_MS} while paused. */
+  #pauseStall: NodeJS.Timeout | undefined;
+  /** Nobody took the claim's events while the connection was paused: read on until the claims
+   * end, as without one. */
+  #pauseGaveUp = false;
   #maxChannelInboundBytes: number;
   #transport: ChannelTransport;
   #drain: Drain;
@@ -594,6 +631,8 @@ export class SealantClient {
         timer = setTimeout(() => fail(new RequestTimeoutError(command, timeoutMs)), timeoutMs);
       }
       signal?.addEventListener("abort", onAbort, { once: true });
+      // A request waits on an answer behind the events: never paused while it does.
+      this.#applyEventPressure();
       this.#stream.write(frame, (error) => {
         if (error) fail(error);
       });
@@ -649,13 +688,19 @@ export class SealantClient {
 
   /** A channel finished. One closed here first (`destroy()`, an overflow, the end of iterating)
    * may still have frames in flight, and sealantd may still be sending on it: drop what comes,
-   * and close it on sealantd. */
+   * and close it on sealantd. One sealantd ended is closed there too: an older sealantd keeps a
+   * forward whose target ended, and its socket, until it is told. */
   #release(channelId: string): void {
     const channel = this.#channels.get(channelId);
     this.#channels.delete(channelId);
     const close = this.#closers.get(channelId);
     this.#closers.delete(channelId);
-    if (this.#closed || channel === undefined || channel.closeCause?.kind === "remote") return;
+    if (this.#closed || channel === undefined) return;
+    if (channel.closeCause?.kind === "remote") {
+      // Its End has come: nothing more does.
+      if (close) this.request(close).catch(() => {});
+      return;
+    }
     this.#discard(channelId);
     this.#closeOnDaemon(channelId, close);
   }
@@ -709,6 +754,9 @@ export class SealantClient {
         break;
       case "processAttached":
         channelId = result.value.channelId;
+        if (result.value.stderrChannelId !== undefined) {
+          this.#discard(result.value.stderrChannelId);
+        }
         break;
       default:
         return;
@@ -1013,14 +1061,18 @@ export class SealantClient {
   /**
    * Exec with `attach=true`: the daemon allocates a byte channel bound to the process's stdio and
    * returns {@link ProcessAttached} with its `channelId`. Returns the typed result plus the open
-   * {@link Channel}: stdout and stderr ride its inbound frames. With `stdin`, on a daemon that
-   * names {@link EXEC_ATTACH_STDIN_CAPABILITY}, `write` feeds the process's stdin and `end()`
-   * closes it. Otherwise the channel takes no input and `write` throws: use
-   * {@link SealantClient.writeStdin} with the process id.
+   * {@link Channel}: stdout and stderr ride its inbound frames. With
+   * {@link ExecOptions.separateStderr}, on a daemon that names
+   * {@link EXEC_ATTACH_STDERR_CAPABILITY}, stderr rides `stderrChannel` instead, which ends before
+   * `channel`'s `End` with the exit. With `stdin`, on a daemon that names
+   * {@link EXEC_ATTACH_STDIN_CAPABILITY}, `write` feeds the process's stdin and `end()` closes it
+   * (paced by credits on one that names {@link EXEC_ATTACH_STDIN_WINDOW_CAPABILITY}: wait on
+   * `drained()` when `write` returns `false`). Otherwise the channel takes no input and `write`
+   * throws: use {@link SealantClient.writeStdin} with the process id.
    */
   async execAttached(
     options: ExecOptions,
-  ): Promise<{ result: ProcessAttached; channel: Channel }> {
+  ): Promise<{ result: ProcessAttached; channel: Channel; stderrChannel?: Channel }> {
     const stdin = options.stdin ?? false;
     // Asked beside the exec; frames that come first wait for the channel.
     const feedsStdin = stdin ? this.#supports(EXEC_ATTACH_STDIN_CAPABILITY) : Promise.resolve(false);
@@ -1039,15 +1091,20 @@ export class SealantClient {
               options.timeoutMillis === undefined ? undefined : BigInt(options.timeoutMillis),
             background: options.background ?? false,
             attach: true,
+            separateStderr: options.separateStderr ?? false,
             secretEnv: options.secretEnv ?? [],
           },
         }),
       ),
       "processAttached",
     ) as ProcessAttached;
+    const { stderrChannelId } = result;
     return {
       result,
       channel: this.#openChannel(result.channelId, undefined, await feedsStdin),
+      ...(stderrChannelId === undefined
+        ? {}
+        : { stderrChannel: this.#openChannel(stderrChannelId, undefined, false) }),
     };
   }
 
@@ -1060,7 +1117,8 @@ export class SealantClient {
    * calls after it, and on other connections, get only what was missed since. A connection that
    * closes before they are all sent hands them back for the next ask, so a consumer may see some
    * twice (events are unique by `eventId`). Iterate the events while this runs: the backlog can
-   * be larger than {@link ClientOptions.maxQueuedEvents}.
+   * be larger than {@link ClientOptions.maxQueuedEvents}, and the client pauses the connection
+   * while the reader catches up. Live events broadcast meanwhile come after the backlog.
    *
    * sealantd counts them delivered once they are written to the connection. A consumer that must
    * store them first uses {@link SealantClient.claimSpooledEvents} instead.
@@ -1125,18 +1183,66 @@ export class SealantClient {
     options: ClaimSpooledOptions,
   ): Promise<number> {
     const { liveAck = false, ...request } = options;
-    const result = resultValue(
-      okResult(
-        await this.request(
-          command === "eventsClaimSpooled"
-            ? { case: "eventsClaimSpooled", value: { liveAck } }
-            : { case: "eventsReplaySpooled", value: {} },
-          request,
-        ),
-      ),
-      "spooledEventsReplayed",
-    ) as { events: bigint };
+    // Counted before the request is sent, so it is not taken for one an event answers.
+    this.#claims += 1;
+    let response: ControlResponse;
+    try {
+      response = await this.request(
+        command === "eventsClaimSpooled"
+          ? { case: "eventsClaimSpooled", value: { liveAck } }
+          : { case: "eventsReplaySpooled", value: {} },
+        request,
+      );
+    } finally {
+      this.#claims -= 1;
+      if (this.#claims === 0) this.#pauseGaveUp = false;
+      this.#applyEventPressure();
+    }
+    const result = resultValue(okResult(response), "spooledEventsReplayed") as { events: bigint };
     return Number(result.events);
+  }
+
+  /**
+   * Pace a spool claim's events by pausing the connection: sealantd sends a backlog as fast as
+   * the connection takes it, and the queue it fills holds {@link ClientOptions.maxQueuedEvents}.
+   * The connection pauses once the queue is half full and resumes once it is down to a quarter,
+   * and only while
+   *
+   * - a claim or replay waits for its answer: a connection whose events nobody reads otherwise
+   *   never holds up its channels;
+   * - no other request waits for one: an answer comes behind the events, so a consumer that
+   *   awaits one (an ack) before it reads on gets it, rather than waiting on itself;
+   * - somebody takes the events: nobody took one for {@link CLAIM_PAUSE_STALL_MS} and the client
+   *   reads on until the claims end, dropping what the queue cannot hold, as before.
+   */
+  #applyEventPressure(): void {
+    const pacing =
+      this.#claims > 0 && !this.#pauseGaveUp && !this.#closed && this.#pending.size <= this.#claims;
+    const full =
+      this.#queuedEvents >= this.#maxQueuedEvents / 2 ||
+      this.#queuedEventBytes >= this.#maxQueuedEventBytes / 2;
+    const room =
+      this.#queuedEvents <= this.#maxQueuedEvents / 4 &&
+      this.#queuedEventBytes <= this.#maxQueuedEventBytes / 4;
+    if (!this.#paused && pacing && full) {
+      this.#paused = true;
+      this.#stream.pause();
+      this.#armPauseStall();
+    } else if (this.#paused && (!pacing || room)) {
+      this.#paused = false;
+      clearTimeout(this.#pauseStall);
+      this.#pauseStall = undefined;
+      this.#stream.resume();
+    }
+  }
+
+  #armPauseStall(): void {
+    clearTimeout(this.#pauseStall);
+    this.#pauseStall = setTimeout(() => {
+      this.#pauseGaveUp = true;
+      this.#applyEventPressure();
+    }, CLAIM_PAUSE_STALL_MS);
+    this.#pauseStall.unref();
   }
 
   /**
@@ -1156,6 +1262,8 @@ export class SealantClient {
         if (queued?.kind === "event") {
           self.#queuedEvents -= 1;
           self.#queuedEventBytes -= queued.bytes;
+          if (self.#paused) self.#armPauseStall();
+          self.#applyEventPressure();
           return Promise.resolve({ value: queued.event, done: false });
         }
         if (queued?.kind === "gap") return Promise.reject(queued.error);
@@ -1199,6 +1307,7 @@ export class SealantClient {
         this.#onLagged(message.message.value);
       }
     }
+    this.#applyEventPressure();
   }
 
   /** Frames buffered per not-yet-registered channel (a full session journal replay fits). */
@@ -1290,6 +1399,9 @@ export class SealantClient {
       case "end":
         channel.pushEnd(frame.payload.value);
         break;
+      case "windowUpdate":
+        channel.pushWindow(frame.payload.value.credits);
+        break;
       default:
         break;
     }
@@ -1356,6 +1468,7 @@ export class SealantClient {
   #onClose(): void {
     this.#closed = true;
     clearInterval(this.#liveness);
+    clearTimeout(this.#pauseStall);
     const reason = () => this.#lost ?? new Error("connection closed");
     this.#drain.fail(reason());
     for (const waiter of this.#eventWaiters.splice(0)) {

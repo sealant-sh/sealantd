@@ -356,6 +356,9 @@ message ExecArgs {
   // Run as this user: a login name or a decimal uid.
   optional string user = 13;
   repeated SecretEnvVar secret_env = 14;
+  // With `attach`: stderr goes to a channel of its own (`ProcessAttached.stderr_channel_id`)
+  // instead of sharing stdout's. A daemon without `exec.attach-stderr.v1` ignores it.
+  bool separate_stderr = 15;
 }
 
 message ExecutionStartArgs {
@@ -718,7 +721,15 @@ message StreamAttached {
 }
 message ForwardOpened { string channel_id = 1; optional string bound_session_id = 2; }
 message SftpOpened { string channel_id = 1; }
-message ProcessAttached { string process_id = 1; int32 pid = 2; int32 pgid = 3; string channel_id = 4; }
+message ProcessAttached {
+  string process_id = 1;
+  int32 pid = 2;
+  int32 pgid = 3;
+  string channel_id = 4;
+  // With `ExecArgs.separate_stderr`: the read-only channel the process's stderr streams on. Its
+  // End comes before `channel_id`'s, which carries the exit.
+  optional string stderr_channel_id = 5;
+}
 message CaptureStaged { uint64 n = 1; string capture_id = 2; CaptureKind kind = 3; bool unchanged = 4; }
 // One class's snaps (`CaptureStatusReport.snaps`). A snap that fails for any reason, scheduled or
 // forced, is counted here and its error kept until one succeeds.

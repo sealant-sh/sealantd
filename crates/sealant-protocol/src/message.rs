@@ -238,6 +238,7 @@ mod tests {
                 secret_env: vec![],
                 stdin: false,
                 attach: false,
+                separate_stderr: false,
                 timeout_millis: None,
                 background: false,
                 capture: None,

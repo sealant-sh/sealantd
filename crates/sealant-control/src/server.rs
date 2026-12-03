@@ -31,9 +31,11 @@ use crate::service::{
 pub const OUTBOUND_CAPACITY: usize = 256;
 
 /// How long the reader waits for room in one channel's inbound queue before it closes that
-/// channel. The protocol has no credits, so a full queue holding the reader is the connection's
-/// flow control: a slow far end slows the whole connection, as before. One that takes nothing
-/// for this long has stopped reading, and only its channel is closed.
+/// channel. Without credits, a full queue holding the reader is the connection's flow control: a
+/// slow far end slows the whole connection, as before. One that takes nothing for this long has
+/// stopped reading, and only its channel is closed. A channel whose sink is paced by credits (an
+/// attached exec's stdin) holds every frame a client within its credits can send, so it never
+/// meets this.
 pub const INBOUND_STALL: Duration = Duration::from_secs(10);
 
 /// The most requests one connection runs beside its reader at once. Past it a request is
@@ -440,6 +442,7 @@ pub async fn handle_connection<S, R, W>(
         shutdown: shutdown.clone(),
         stop_events: Arc::new(Notify::new()),
         closed: CancellationToken::new(),
+        live_events: Arc::new(Mutex::new(())),
     };
 
     // Writer task: the single owner of the write half; drains responses and forwarded events.
@@ -456,9 +459,12 @@ pub async fn handle_connection<S, R, W>(
     // Forwarder task: fan telemetry events into the outbound queue for this connection. When the
     // connection falls behind the event stream, the subscription says so, and the notice goes to
     // the client in place of the events it missed, so it knows to look again.
+    // Each send holds `live_events`, so a replay of spooled events that holds it is never
+    // overtaken by a live event: one broadcast while the replay runs waits for it.
     let mut events = service.subscribe_events();
     let event_tx = out_tx.clone();
     let stop_events = conn.stop_events.clone();
+    let live_events = conn.live_events.clone();
     let draining = CancellationToken::new();
     let drain = draining.clone();
     let mut forwarder = tokio::spawn(async move {
@@ -478,7 +484,16 @@ pub async fn handle_connection<S, R, W>(
                     "event subscriber lagged"
                 );
             }
-            if event_tx.send(delivery.into()).await.is_err() {
+            let sent = async {
+                let _turn = live_events.lock().await;
+                event_tx.send(delivery.into()).await
+            };
+            let sent = tokio::select! {
+                biased;
+                () = stop_events.notified() => return,
+                sent = sent => sent,
+            };
+            if sent.is_err() {
                 return;
             }
         }
@@ -490,7 +505,11 @@ pub async fn handle_connection<S, R, W>(
             let Ok(Some(delivery)) = tokio::time::timeout_at(quiet, events.recv()).await else {
                 return;
             };
-            let sent = tokio::time::timeout_at(deadline, event_tx.send(delivery.into())).await;
+            let sent = tokio::time::timeout_at(deadline, async {
+                let _turn = live_events.lock().await;
+                event_tx.send(delivery.into()).await
+            })
+            .await;
             if !matches!(sent, Ok(Ok(()))) {
                 return;
             }

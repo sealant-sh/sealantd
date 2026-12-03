@@ -17,6 +17,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { toJson } from "@bufbuild/protobuf";
 
 import {
+  EXEC_ATTACH_STDERR_CAPABILITY,
+  EXEC_ATTACH_STDIN_WINDOW_CAPABILITY,
   LIVE_ACK_CAPABILITY,
   SPOOL_ACK_CAPABILITY,
   SealantClient,
@@ -198,6 +200,92 @@ test("an attached exec with stdin reads what the client writes on its channel", 
     rmSync(socketPath, { force: true });
   }
 });
+
+async function readAll(channel: AsyncIterable<Uint8Array>): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of channel) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString();
+}
+
+test("separateStderr streams stderr on a channel of its own; without it the two stay mixed", async () => {
+  const socketPath = uniqueSocket();
+  const { client, child } = await SealantClient.spawn({ binPath, socketPath, workspace: tmpdir() });
+  try {
+    assert.ok((await client.getCapabilities()).supports.includes(EXEC_ATTACH_STDERR_CAPABILITY));
+    const script = "echo out1; echo err1 >&2; echo out2";
+    const split = await client.execAttached({
+      executable: "/bin/sh",
+      args: ["-c", script],
+      separateStderr: true,
+    });
+    assert.ok(split.stderrChannel, "a stderr channel");
+    assert.throws(() => split.stderrChannel?.write(Buffer.from("x")), /takes no input/);
+    const [out, err] = await Promise.all([readAll(split.channel), readAll(split.stderrChannel)]);
+    assert.equal(out, "out1\nout2\n");
+    assert.equal(err, "err1\n");
+    const exit = await split.channel.closed;
+    assert.ok(exit.kind === "remote" && exit.end.exitCode === 0, JSON.stringify(exit));
+    const errEnd = await split.stderrChannel.closed;
+    assert.equal(errEnd.kind, "remote");
+
+    const mixed = await client.execAttached({ executable: "/bin/sh", args: ["-c", script] });
+    assert.equal(mixed.stderrChannel, undefined);
+    const all = await readAll(mixed.channel);
+    assert.deepEqual(all.split("\n").filter(Boolean).sort(), ["err1", "out1", "out2"]);
+
+    await client.shutdown(200);
+  } finally {
+    client.close();
+    await waitExit(child);
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test(
+  "an exec that leaves its input unread for longer than the stall survives, and the connection keeps answering",
+  { timeout: 60000 },
+  async () => {
+    const socketPath = uniqueSocket();
+    const { client, child } = await SealantClient.spawn({ binPath, socketPath, workspace: tmpdir() });
+    try {
+      assert.ok(
+        (await client.getCapabilities()).supports.includes(EXEC_ATTACH_STDIN_WINDOW_CAPABILITY),
+      );
+      // Reads nothing for 11 s, past sealantd's 10 s stall, then everything.
+      const { channel } = await client.execAttached({
+        executable: "/bin/sh",
+        args: ["-c", "sleep 11; wc -c"],
+        stdin: true,
+      });
+      const output = readAll(channel);
+      const input = Buffer.alloc(16 << 20, 7);
+      const started = Date.now();
+      let slowest = 0;
+      const answering = (async () => {
+        while (Date.now() - started < 12000) {
+          const asked = Date.now();
+          await client.health();
+          slowest = Math.max(slowest, Date.now() - asked);
+          await delay(500);
+        }
+      })();
+      for (let at = 0; at < input.length; at += 64 * 1024) {
+        if (!channel.write(input.subarray(at, at + 64 * 1024))) await channel.drained();
+      }
+      channel.end();
+      await answering;
+      assert.equal((await output).trim(), String(input.length));
+      const exit = await channel.closed;
+      assert.ok(exit.kind === "remote" && exit.end.exitCode === 0, JSON.stringify(exit));
+      assert.ok(slowest < 2000, `a health check waited ${slowest} ms behind the unread input`);
+      await client.shutdown(200);
+    } finally {
+      client.close();
+      await waitExit(child);
+      rmSync(socketPath, { force: true });
+    }
+  },
+);
 
 test("returns a typed control error for an unknown executable", async () => {
   const socketPath = uniqueSocket();

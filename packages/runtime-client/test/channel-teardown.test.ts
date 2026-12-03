@@ -71,6 +71,8 @@ class Daemon extends Duplex {
         ? ({ case: "streamAttached", value: { channelId } } as const)
         : command === "exec"
           ? ({ case: "processAttached", value: { processId: "proc_1", pid: 7, pgid: 7, channelId } } as const)
+          : command === "openForward"
+            ? ({ case: "forwardOpened", value: { channelId } } as const)
           : command === "runtimeGetCapabilities"
             ? ({ case: "capabilities", value: { supports: this.supports } } as const)
             : ({ case: "accepted", value: {} } as const);
@@ -124,6 +126,29 @@ test("a channel destroyed here is detached on sealantd once, and what it still s
   await tick();
   assert.deepEqual(daemon.commands(), ["attachSession", "detachSession"]);
   assert.equal(await heldFor(client, "chan_a"), false, "late frames were kept for an opener");
+  client.close();
+});
+
+test("a forward sealantd ended is still closed there, once", async () => {
+  const daemon = new Daemon();
+  daemon.channel = "chan_fwd";
+  const client = SealantClient.fromStream(daemon);
+  const { channel } = await client.openForward({ host: "127.0.0.1", port: 80, protocol: "tcp" });
+  // The target closed first: sealantd sends the End. An older sealantd then keeps the forward,
+  // and its socket, until the client closes it.
+  daemon.push(
+    encodeFrame(
+      encodeServer(
+        create(ServerMessageSchema, {
+          message: { case: "stream", value: { channelId: "chan_fwd", seq: 0n, payload: { case: "end", value: {} } } },
+        }),
+      ),
+    ),
+  );
+  const cause = await channel.closed;
+  assert.equal(cause.kind, "remote");
+  await tick();
+  assert.deepEqual(daemon.commands(), ["openForward", "closeForward"]);
   client.close();
 });
 

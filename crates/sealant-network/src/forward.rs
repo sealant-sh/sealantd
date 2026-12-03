@@ -6,8 +6,11 @@
 //!
 //! This is a *raw byte conduit*: payload never touches the telemetry `EventBus`. Outbound (socket →
 //! gateway) bytes become [`StreamFrame::Data`] on the connection's backpressured `out_tx`; inbound
-//! (gateway → socket) [`StreamPayload`] frames arrive on an mpsc fed by the control reader. Either
-//! side's EOF/half-close maps to a [`StreamFrame::End`], mirroring `copy_bidirectional` semantics.
+//! (gateway → socket) [`StreamPayload`] frames arrive on an mpsc fed by the control reader. The
+//! client's `End` half-closes the target's socket; the target's EOF ends the forward: sealantd
+//! sends its one `End`, writes what the client had already sent, and closes the socket by itself
+//! ([`OpenForward::ended`]). A client takes that `End` as the channel's full close and sends
+//! nothing more, so a forward never waits on a client to say it is done.
 
 use std::collections::HashMap;
 use std::io;
@@ -24,8 +27,8 @@ use sealant_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::owner::{Connection, LiveProcFs, Owner, refusal_error, verify};
@@ -40,6 +43,10 @@ const UDP_BUF: usize = 65_536;
 /// a forward's open beside its reader and drops it when the connection closes, so this bounds
 /// only how long the open's own response waits.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long a forward whose target ended its side goes on writing what the client had already
+/// sent, for a target that still reads, before its socket is closed regardless.
+pub const FLUSH_AFTER_END: Duration = Duration::from_secs(5);
 
 /// How long one address gets before the next one starts alongside it, so a stalled address
 /// cannot use up the deadline its host's other addresses need (RFC 8305's default delay).
@@ -215,11 +222,29 @@ impl ForwardEntry {
     }
 }
 
-/// Registry of live forwards, keyed by channel id. Connection-scoped teardown drops the inbound
-/// sinks (closing `gateway_to_socket`); [`ForwardRuntime::close`] aborts a single forward eagerly.
+type Forwards = Arc<Mutex<HashMap<ChannelId, ForwardEntry>>>;
+
+fn lock(forwards: &Forwards) -> std::sync::MutexGuard<'_, HashMap<ChannelId, ForwardEntry>> {
+    forwards.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registry of live forwards, keyed by channel id. A TCP forward leaves it by itself once its
+/// target's side ends; [`ForwardRuntime::close`] aborts a single forward eagerly, and
+/// connection-scoped teardown closes every forward the connection opened.
 #[derive(Debug, Default)]
 pub struct ForwardRuntime {
-    inner: Mutex<HashMap<ChannelId, ForwardEntry>>,
+    inner: Forwards,
+}
+
+/// An open forward.
+#[derive(Debug)]
+pub struct OpenForward {
+    /// Where the client's frames go (gateway → target): the channel's inbound sink.
+    pub inbound: mpsc::Sender<StreamPayload>,
+    /// Resolves once the forward has sent its `End` (the target's side ended, a read failed, the
+    /// owner exited) or was closed. Its channel's sink and closer can go then: the forward
+    /// finishes writing what is queued, closes its socket and leaves the runtime by itself.
+    pub ended: oneshot::Receiver<()>,
 }
 
 impl ForwardRuntime {
@@ -231,9 +256,10 @@ impl ForwardRuntime {
 
     /// Open a forward to `host:port` bound to `channel_id`.
     ///
-    /// On success returns the inbound sink (gateway → socket) the caller must register in the
-    /// connection's channel registry so reader-routed `Stream` frames reach the socket. On connect
-    /// failure returns a [`ControlError`] (the caller may also emit a `StreamFrame::End{error}`).
+    /// On success returns the [`OpenForward`]: the inbound sink (gateway → socket) the caller must
+    /// register in the connection's channel registry so reader-routed `Stream` frames reach the
+    /// socket, and word of the forward's end, when the caller forgets them. On connect failure
+    /// returns a [`ControlError`] (the caller may also emit a `StreamFrame::End{error}`).
     ///
     /// With an `owner`, the forward opens only once the session's processes, and no other, hold
     /// the connection's far end ([`crate::owner`]); no byte crosses before. The dial and the check
@@ -252,7 +278,7 @@ impl ForwardRuntime {
         protocol: ForwardProtocol,
         owner: Option<ForwardOwner>,
         out_tx: mpsc::Sender<ServerMessage>,
-    ) -> Result<mpsc::Sender<StreamPayload>, ControlError> {
+    ) -> Result<OpenForward, ControlError> {
         if protocol == ForwardProtocol::Udp {
             if owner.is_some() {
                 return Err(ControlError::invalid_argument(
@@ -279,9 +305,18 @@ impl ForwardRuntime {
 
         // Inbound (gateway → socket): bounded so a slow socket backpressures the gateway.
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<StreamPayload>(64);
+        let (ended_tx, ended) = oneshot::channel();
+        // Dropped once the write side is done: it wrote what was queued, or it stopped.
+        let (wrote_tx, wrote) = oneshot::channel::<()>();
 
-        // gateway → socket: write inbound Data; an inbound End half-closes the write side.
+        // Held while the pumps start, so a forward that ends at once leaves the map after it
+        // went in.
+        let mut forwards = lock(&self.inner);
+
+        // gateway → socket: write inbound Data; an inbound End half-closes the write side. It
+        // also ends once the sink is dropped: the channel was forgotten after the forward ended.
         let gateway_to_socket = tokio::spawn(async move {
+            let _wrote = wrote_tx;
             while let Some(payload) = inbound_rx.recv().await {
                 match payload {
                     StreamPayload::Data { data } => {
@@ -301,21 +336,35 @@ impl ForwardRuntime {
         });
 
         // socket → gateway: read raw bytes, push StreamFrame::Data (awaited = backpressure).
+        // Once it stops, the forward is over: its End is sent, the caller is told, and what the
+        // client already sent is written (a target that ended its side cleanly may still read
+        // it) for at most `FLUSH_AFTER_END` before the socket closes.
         let s2g_channel = channel_id.clone();
         let owner_exit = owner.map(|owner| owner.exited);
         let write_pump = gateway_to_socket.abort_handle();
+        let registry = self.inner.clone();
         let socket_to_gateway = tokio::spawn(async move {
-            pump_socket_to_gateway(read_half, s2g_channel, out_tx, owner_exit, write_pump).await;
+            let end =
+                pump_socket_to_gateway(read_half, s2g_channel.clone(), out_tx, owner_exit).await;
+            let _ = ended_tx.send(());
+            if matches!(end, PumpEnd::Eof) {
+                let _ = tokio::time::timeout(FLUSH_AFTER_END, wrote).await;
+            }
+            write_pump.abort();
+            lock(&registry).remove(&s2g_channel);
         });
 
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        forwards.insert(
             channel_id,
             ForwardEntry {
                 socket_to_gateway,
                 gateway_to_socket,
             },
         );
-        Ok(inbound_tx)
+        Ok(OpenForward {
+            inbound: inbound_tx,
+            ended,
+        })
     }
 
     /// Open a connected-UDP forward to `host:port` bound to `channel_id`.
@@ -335,7 +384,7 @@ impl ForwardRuntime {
         host: &str,
         port: u16,
         out_tx: mpsc::Sender<ServerMessage>,
-    ) -> Result<mpsc::Sender<StreamPayload>, ControlError> {
+    ) -> Result<OpenForward, ControlError> {
         let socket = UdpSocket::bind(("0.0.0.0", 0)).await.map_err(|e| {
             ControlError::new(
                 ControlErrorCode::InternalError,
@@ -352,12 +401,15 @@ impl ForwardRuntime {
 
         // Inbound (gateway → socket): bounded so a fast gateway backpressures.
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<StreamPayload>(64);
+        // UDP has no end of its own: a flow lasts until it is closed, which drops this.
+        let (ended_tx, ended) = oneshot::channel::<()>();
 
         // socket → gateway: every received datagram becomes exactly one Data frame.
         let s2g_channel = channel_id.clone();
         let s2g_out = out_tx.clone();
         let s2g_socket = Arc::clone(&socket);
         let socket_to_gateway = tokio::spawn(async move {
+            let _ended = ended_tx;
             let mut buf = vec![0u8; UDP_BUF];
             let mut seq: u64 = 0;
             loop {
@@ -392,24 +444,23 @@ impl ForwardRuntime {
             }
         });
 
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        lock(&self.inner).insert(
             channel_id,
             ForwardEntry {
                 socket_to_gateway,
                 gateway_to_socket,
             },
         );
-        Ok(inbound_tx)
+        Ok(OpenForward {
+            inbound: inbound_tx,
+            ended,
+        })
     }
 
     /// Close a forward eagerly, aborting both pumps. Idempotent.
     pub fn close(&self, channel_id: &ChannelId) {
-        if let Some(entry) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(channel_id)
-        {
+        let entry = lock(&self.inner).remove(channel_id);
+        if let Some(entry) = entry {
             entry.abort();
         }
     }
@@ -417,7 +468,7 @@ impl ForwardRuntime {
     /// Number of live forwards.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock(&self.inner).len()
     }
 
     /// Whether there are no live forwards.
@@ -489,18 +540,19 @@ enum PumpEnd {
     Eof,
     ReadFailed(io::Error),
     OwnerExited,
+    /// The connection is gone: no `End` is sent.
+    Disconnected,
 }
 
 /// Pump the socket read half to the gateway, and send the forward's one final
 /// `StreamFrame::End`: clean at EOF, with the error on a read error, and with `owner-exited`
-/// when a bound forward's owner exits, which also stops `write_pump` writing to the target.
+/// when a bound forward's owner exits. Returns why it stopped.
 async fn pump_socket_to_gateway(
     mut read_half: OwnedReadHalf,
     channel_id: ChannelId,
     out_tx: mpsc::Sender<ServerMessage>,
     mut owner_exit: Option<watch::Receiver<bool>>,
-    write_pump: AbortHandle,
-) {
+) -> PumpEnd {
     let mut buf = vec![0u8; READ_BUF];
     let mut seq: u64 = 0;
     let end = loop {
@@ -522,18 +574,16 @@ async fn pump_socket_to_gateway(
             sent = out_tx.send(ServerMessage::Stream(frame)) => sent,
         };
         if sent.is_err() {
-            return;
+            return PumpEnd::Disconnected;
         }
     };
-    let error = match end {
+    let error = match &end {
         PumpEnd::Eof => None,
         PumpEnd::ReadFailed(e) => Some(e.to_string()),
-        PumpEnd::OwnerExited => {
-            write_pump.abort();
-            Some(ForwardBindingRefusal::OwnerExited.reason().to_owned())
-        }
+        PumpEnd::OwnerExited => Some(ForwardBindingRefusal::OwnerExited.reason().to_owned()),
+        PumpEnd::Disconnected => return end,
     };
-    let end = StreamFrame::end(
+    let frame = StreamFrame::end(
         channel_id,
         u64::MAX,
         StreamEnd {
@@ -542,7 +592,8 @@ async fn pump_socket_to_gateway(
             error,
         },
     );
-    let _ = out_tx.send(ServerMessage::Stream(end)).await;
+    let _ = out_tx.send(ServerMessage::Stream(frame)).await;
+    end
 }
 
 #[cfg(test)]
@@ -586,7 +637,8 @@ mod tests {
                 out_tx,
             )
             .await
-            .expect("open forward");
+            .expect("open forward")
+            .inbound;
         assert_eq!(rt.len(), 1);
 
         // Send bytes inbound (gateway → socket).
@@ -668,7 +720,8 @@ mod tests {
                 out_tx,
             )
             .await
-            .expect("open forward");
+            .expect("open forward")
+            .inbound;
         assert_eq!(rt.len(), 1);
 
         // The socket→gateway pump is now blocked on read() (upstream never writes). close() must
@@ -680,6 +733,58 @@ mod tests {
             .await
             .expect("upstream must see EOF once the aborted pump drops the socket")
             .expect("eof signal");
+    }
+
+    /// A target that closes first ends the forward on its own: once the channel's sink is
+    /// forgotten (as the connection does on `ended`), the socket closes and the entry leaves the
+    /// runtime, with no `close` from the client.
+    #[tokio::test]
+    async fn a_forward_whose_target_closes_first_leaves_by_itself() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            s.write_all(b"bye").await.expect("write");
+        });
+
+        let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(8);
+        let rt = ForwardRuntime::new();
+        let opened = rt
+            .open(
+                ChannelId::new("chan_first"),
+                "127.0.0.1",
+                addr.port(),
+                ForwardProtocol::Tcp,
+                None,
+                out_tx,
+            )
+            .await
+            .expect("open forward");
+        loop {
+            match out_rx.recv().await.expect("out frame") {
+                ServerMessage::Stream(StreamFrame {
+                    payload: StreamPayload::End(end),
+                    ..
+                }) => {
+                    assert!(end.error.is_none(), "clean end: {end:?}");
+                    break;
+                }
+                ServerMessage::Stream(_) => {}
+                other => panic!("expected data or end, got {other:?}"),
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), opened.ended)
+            .await
+            .expect("the forward says it ended")
+            .expect("ended, not dropped");
+        drop(opened.inbound);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rt.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the forward leaves the runtime by itself");
     }
 
     /// UDP loopback echo: datagram boundaries must survive both directions —
@@ -715,7 +820,8 @@ mod tests {
                 out_tx,
             )
             .await
-            .expect("open udp forward");
+            .expect("open udp forward")
+            .inbound;
         assert_eq!(rt.len(), 1);
 
         // Two distinct datagrams must come back as two distinct Data frames.

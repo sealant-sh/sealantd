@@ -95,6 +95,7 @@ pub(crate) async fn apply<R: FnOnce() + Send + 'static>(
                 secret_env: vec![],
                 stdin: false,
                 attach: false,
+                separate_stderr: false,
                 timeout_millis: None,
                 background: true,
                 capture: None,

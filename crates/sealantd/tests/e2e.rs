@@ -35,6 +35,7 @@ fn exec_args(executable: &str, args: &[&str]) -> ExecArgs {
         secret_env: vec![],
         stdin: false,
         attach: false,
+        separate_stderr: false,
         timeout_millis: None,
         background: false,
         capture: None,

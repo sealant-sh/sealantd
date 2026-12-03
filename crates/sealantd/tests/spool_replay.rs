@@ -413,3 +413,96 @@ async fn a_daemon_that_spools_nothing_does_not_say_it_can_replay() {
     }
     assert!(supports.iter().any(|s| s == "events.lagged.v1"));
 }
+
+/// Live events broadcast while a claim's replay is still going out to a slow client arrive after
+/// it, in sequence order: none overtakes an older, replayed one (which sealant would record as a
+/// gap). One broadcast just before the claim took its place may come again, after the replay,
+/// and is told apart by its `eventId`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_events_never_overtake_a_claims_replay() {
+    let spool_dir = tempfile::tempdir().expect("tmp");
+    let runtime = started(spool_dir.path()).await;
+    // Broadcast with no client that asks for the spool: they wait for a claim.
+    const MISSED: usize = 2000;
+    for _ in 0..MISSED {
+        runtime.publish_heartbeat();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A small pipe and a slow reader keep the replay going out while live events come.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (mut client, server) = tokio::io::duplex(4 * 1024);
+    let (read, write) = tokio::io::split(server);
+    let connection = runtime.clone();
+    tokio::spawn(async move {
+        let _shutdown_tx = shutdown_tx;
+        handle_connection(connection, read, write, shutdown_rx).await;
+    });
+    let request = ControlRequest::new(
+        RequestId::new("claim"),
+        Command::EventsClaimSpooled { live_ack: false },
+    );
+    let body = sealant_protocol::encode_client(&ClientMessage::Request(request));
+    write_frame(&mut client, &body, MAX).await.expect("write");
+    // Live events start once the replay has: before the claim is handled, one may go out ahead
+    // of it, as it would have without the claim.
+    const LIVE: usize = 200;
+    let publisher = runtime.clone();
+    let mut live = None;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut sequences = Vec::new();
+    let mut answered = false;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Every missed and live heartbeat, and the claim's answer.
+        let mut heartbeats = 0;
+        let mut frames = 0u64;
+        while !(answered && heartbeats >= MISSED + LIVE) {
+            let body = read_frame(&mut client, MAX)
+                .await
+                .expect("read")
+                .expect("frame");
+            frames += 1;
+            if frames.is_multiple_of(50) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            match sealant_protocol::decode_server(&body).expect("decode") {
+                ServerMessage::Event(env) => {
+                    if live.is_none() {
+                        let publisher = publisher.clone();
+                        live = Some(tokio::spawn(async move {
+                            for _ in 0..LIVE {
+                                publisher.publish_heartbeat();
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                        }));
+                    }
+                    if !seen.insert(env.event_id.clone()) {
+                        continue;
+                    }
+                    if matches!(env.payload, EventPayload::RuntimeHeartbeat(_)) {
+                        heartbeats += 1;
+                    }
+                    sequences.push(env.sequence.get());
+                }
+                ServerMessage::Response(response)
+                    if response.request_id == RequestId::new("claim") =>
+                {
+                    assert!(response.is_ok(), "{response:?}");
+                    answered = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("every event arrives");
+    live.expect("the replay began").await.expect("publisher");
+    let out_of_order: Vec<_> = sequences.windows(2).filter(|w| w[0] >= w[1]).collect();
+    assert!(
+        out_of_order.is_empty(),
+        "{} events arrived after a later one, first {:?}",
+        out_of_order.len(),
+        out_of_order.first()
+    );
+}

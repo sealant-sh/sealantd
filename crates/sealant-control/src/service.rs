@@ -7,7 +7,7 @@ use sealant_protocol::{
     ChannelId, ControlRequest, ControlResponse, EventDelivery, EventEnvelope, EventsLagged,
     Sequence, ServerMessage, StreamPayload,
 };
-use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 /// The per-connection registry of open byte conduits.
@@ -56,6 +56,9 @@ pub struct ConnHandle {
     /// Cancelled once the connection's reader stops, so a request still running for it (a
     /// forward's dial) gives up instead of finishing for a peer that is gone.
     pub closed: CancellationToken,
+    /// Held by the connection's event forwarder around each event it sends, and by a replay of
+    /// spooled events for as long as it runs; see [`ConnHandle::hold_live_events`].
+    pub live_events: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for ConnHandle {
@@ -69,6 +72,14 @@ impl ConnHandle {
     /// reads them.
     pub fn stop_events(&self) {
         self.stop_events.notify_one();
+    }
+
+    /// Hold back the live events this connection is sent until the returned guard drops. Taken
+    /// once the forwarder has sent the event it holds, so every live event after this goes out
+    /// after whatever the holder sends meanwhile: a replay of older, spooled events stays ahead
+    /// of the live ones broadcast while it runs, which wait in the connection's subscription.
+    pub async fn hold_live_events(&self) -> OwnedMutexGuard<()> {
+        self.live_events.clone().lock_owned().await
     }
 
     /// Register a freshly opened channel's inbound sink so reader-routed `Stream` frames reach it.

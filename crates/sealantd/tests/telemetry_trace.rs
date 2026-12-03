@@ -129,6 +129,7 @@ async fn a_traced_request_is_exported_in_the_callers_trace_and_no_canary_with_it
                 }],
                 stdin: false,
                 attach: false,
+                separate_stderr: false,
                 timeout_millis: None,
                 background: false,
                 capture: None,

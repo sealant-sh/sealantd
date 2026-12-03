@@ -829,6 +829,7 @@ impl From<ExecArgs> for wire::ExecArgs {
             graceful_signal: a.graceful_signal.map(enum_i32::<_, wire::Signal>),
             attach: a.attach,
             user: a.user,
+            separate_stderr: a.separate_stderr,
         }
     }
 }
@@ -850,6 +851,7 @@ impl TryFrom<wire::ExecArgs> for ExecArgs {
             graceful_signal: a.graceful_signal.map(signal).transpose()?,
             attach: a.attach,
             user: a.user,
+            separate_stderr: a.separate_stderr,
         })
     }
 }
@@ -1582,6 +1584,7 @@ impl From<CommandResult> for wire::command_result::Result {
                 pid: p.pid,
                 pgid: p.pgid,
                 channel_id: p.channel_id.into_inner(),
+                stderr_channel_id: opt_id(p.stderr_channel_id),
             }),
             CommandResult::ForwardOpened(f) => W::ForwardOpened(wire::ForwardOpened {
                 channel_id: f.channel_id.into_inner(),
@@ -1745,6 +1748,7 @@ impl TryFrom<wire::command_result::Result> for CommandResult {
                 pid: p.pid,
                 pgid: p.pgid,
                 channel_id: ChannelId::new(p.channel_id),
+                stderr_channel_id: p.stderr_channel_id.map(ChannelId::new),
             }),
             W::ForwardOpened(f) => CommandResult::ForwardOpened(ForwardOpened {
                 channel_id: ChannelId::new(f.channel_id),
@@ -2109,6 +2113,7 @@ mod tests {
                 secret_env: vec![],
                 stdin: true,
                 attach: true,
+                separate_stderr: false,
                 timeout_millis: Some(5000),
                 background: false,
                 capture: None,
@@ -2140,6 +2145,7 @@ mod tests {
                 secret_env: secret_env.clone(),
                 stdin: false,
                 attach: false,
+                separate_stderr: false,
                 timeout_millis: None,
                 background: false,
                 capture: None,

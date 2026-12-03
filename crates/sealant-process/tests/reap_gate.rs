@@ -61,6 +61,7 @@ async fn reaper_never_steals_fast_exiting_owned_children() {
                     secret_env: vec![],
                     stdin: false,
                     attach: false,
+                    separate_stderr: false,
                     timeout_millis: None,
                     background: false,
                     capture: None,

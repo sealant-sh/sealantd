@@ -28,7 +28,8 @@ use crate::signals;
 /// gateway connection's backpressured outbound queue as raw [`StreamFrame::Data`], distinct from the
 /// lossy `IoChunk` telemetry tap (§1.A exec-attach). The stdout and stderr capture tasks share a
 /// single sink (and thus a single per-channel `seq`) so the gateway sees one ordered byte stream —
-/// exactly mirroring the PTY session-attach machinery.
+/// exactly mirroring the PTY session-attach machinery — unless stderr has a channel of its own
+/// ([`AttachSink::with_stderr`]).
 ///
 /// Awaiting `out_tx.send(...)` is the backpressure: a capture task only reads its next pipe chunk
 /// once the gateway accepts the previous one, so a slow gateway throttles the pipe drain and the
@@ -45,6 +46,8 @@ pub struct AttachSink {
     /// Set when the client took none of the output for the post-exit drain: the rest was not
     /// sent, and the channel's `End` says so.
     stalled: Arc<AtomicBool>,
+    /// The sink stderr streams on, when it has a channel of its own.
+    stderr: Option<Box<AttachSink>>,
 }
 
 impl AttachSink {
@@ -56,6 +59,43 @@ impl AttachSink {
             out_tx,
             seq: Arc::new(AtomicU64::new(0)),
             stalled: Arc::new(AtomicBool::new(false)),
+            stderr: None,
+        }
+    }
+
+    /// Stream stderr on `channel_id`, a read-only channel of its own on the same connection,
+    /// instead of mixing it into this one. It gets its own `End` once the process's output is
+    /// drained, sent before this channel's `End` with the exit.
+    #[must_use]
+    pub fn with_stderr(mut self, channel_id: ChannelId) -> Self {
+        self.stderr = Some(Box::new(Self::new(channel_id, self.out_tx.clone())));
+        self
+    }
+
+    /// The sink `stream`'s bytes go to.
+    fn for_stream(&self, stream: StreamKind) -> Self {
+        match (stream, &self.stderr) {
+            (StreamKind::Stderr, Some(stderr)) => (**stderr).clone(),
+            _ => self.clone(),
+        }
+    }
+
+    /// Send this channel's `End`. A client that stopped reading gets it only if there is room for
+    /// it, and none holds up the exit's report past the post-exit drain.
+    async fn end(&self, mut end: StreamEnd, wait: Duration) {
+        let stalled = self.stalled.load(Ordering::Relaxed);
+        if stalled {
+            end.error = Some(
+                "the client took none of the output after the process exited; the rest was not \
+                 sent"
+                    .to_owned(),
+            );
+        }
+        let frame = ServerMessage::Stream(StreamFrame::end(self.channel_id.clone(), u64::MAX, end));
+        if stalled {
+            let _ = self.out_tx.try_send(frame);
+        } else {
+            let _ = tokio::time::timeout(wait, self.out_tx.send(frame)).await;
         }
     }
 
@@ -384,7 +424,9 @@ impl ProcessRuntime {
                 corr,
                 redactor.clone(),
                 self.status.clone(),
-                attach.clone(),
+                attach
+                    .as_ref()
+                    .map(|sink| sink.for_stream(StreamKind::Stdout)),
                 Drain {
                     exited: exited_rx.clone(),
                     quiet: drain,
@@ -403,7 +445,9 @@ impl ProcessRuntime {
                 corr,
                 redactor.clone(),
                 self.status.clone(),
-                attach.clone(),
+                attach
+                    .as_ref()
+                    .map(|sink| sink.for_stream(StreamKind::Stderr)),
                 Drain {
                     exited: exited_rx.clone(),
                     quiet: drain,
@@ -453,29 +497,20 @@ impl ProcessRuntime {
             // of stdout/stderr it will get. Emit a final End{exit_code, signal} so the gateway maps
             // the exec channel's exit-status (the lossless analogue of the IoChunk→ProcessExited
             // telemetry).
-            // A client that stopped reading gets the End only if there is room for it, and no
-            // client holds up the exit's report past the post-exit drain.
+            // A stderr channel of its own ends first, so a client waiting on the exit has read
+            // all of both.
             if let Some(sink) = waiter_attach {
-                let stalled = sink.stalled.load(Ordering::Relaxed);
-                let end = ServerMessage::Stream(StreamFrame::end(
-                    sink.channel_id.clone(),
-                    u64::MAX,
-                    StreamEnd {
-                        exit_code: outcome.exit_code,
-                        signal: outcome.signal,
-                        error: stalled.then(|| {
-                            "the client took none of the output after the process exited; \
-                             the rest was not sent"
-                                .to_owned()
-                        }),
-                    },
-                ));
-                if stalled {
-                    let _ = sink.out_tx.try_send(end);
-                } else {
-                    let _ =
-                        tokio::time::timeout(drain * DRAIN_WINDOWS, sink.out_tx.send(end)).await;
+                if let Some(stderr) = &sink.stderr {
+                    stderr
+                        .end(StreamEnd::default(), drain * DRAIN_WINDOWS)
+                        .await;
                 }
+                let exit = StreamEnd {
+                    exit_code: outcome.exit_code,
+                    signal: outcome.signal,
+                    error: None,
+                };
+                sink.end(exit, drain * DRAIN_WINDOWS).await;
             }
             let duration_micros = start.elapsed().as_micros() as u64;
             waiter_entry.set_state(outcome.state);
@@ -909,6 +944,7 @@ mod tests {
             secret_env: vec![],
             stdin: false,
             attach: false,
+            separate_stderr: false,
             timeout_millis: None,
             background: false,
             capture: None,

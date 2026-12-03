@@ -180,6 +180,10 @@ pub struct ExecArgs {
     /// the process is the `IoChunk` tap, which masks it.
     #[serde(default)]
     pub attach: bool,
+    /// With [`Self::attach`], stream stderr on a channel of its own
+    /// ([`ProcessAttached::stderr_channel_id`]) instead of mixing it into the output channel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_stderr: bool,
     /// Timeout after which the process is terminated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_millis: Option<u64>,
@@ -1242,8 +1246,13 @@ pub struct ProcessAttached {
     pub pid: i32,
     /// OS process group id.
     pub pgid: i32,
-    /// The newly minted output channel carrying the process's stdout/stderr.
+    /// The newly minted output channel carrying the process's stdout, and its stderr too unless
+    /// that has a channel of its own. Its `End` carries the exit.
     pub channel_id: ChannelId,
+    /// The read-only channel carrying the process's stderr, when the exec asked for it
+    /// ([`ExecArgs::separate_stderr`]). Its `End` comes before [`Self::channel_id`]'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_channel_id: Option<ChannelId>,
 }
 
 /// Result of `openForward`: the channel the forwarded TCP bytes now flow on.
@@ -1573,6 +1582,7 @@ mod tests {
             secret_env: vec![],
             stdin: false,
             attach: false,
+            separate_stderr: false,
             timeout_millis: None,
             background: false,
             capture: None,
