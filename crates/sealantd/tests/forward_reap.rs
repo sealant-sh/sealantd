@@ -78,6 +78,7 @@ async fn run_forwards(client: &mut DuplexStream, port: u16, count: usize, half_c
             protocol: ForwardProtocol::Tcp,
             dedicated: false,
             owner_session_id: None,
+            output_window_bytes: None,
         });
         let request = ControlRequest::new(RequestId::new(format!("open_{port}_{i}")), open);
         send(client, ClientMessage::Request(request)).await;

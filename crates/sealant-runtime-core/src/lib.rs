@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod idgen;
 pub mod lossy;
+pub mod output_window;
 pub mod redact;
 pub mod status;
 
@@ -21,5 +22,6 @@ pub use config::{
 };
 pub use error::ConfigError;
 pub use idgen::{IdGenerator, new_runtime_id, new_secret};
+pub use output_window::{OutputWindow, WindowClosed};
 pub use redact::{FinishReason, MaskedChunk, REDACTED, Redactor, StreamRedactor};
 pub use status::RuntimeStatus;

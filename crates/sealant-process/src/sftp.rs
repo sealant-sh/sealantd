@@ -13,11 +13,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sealant_protocol::{
     ChannelId, ControlError, ControlErrorCode, ServerMessage, StreamEnd, StreamFrame, StreamPayload,
 };
+use sealant_runtime_core::OutputWindow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -53,7 +54,8 @@ pub fn resolve_sftp_server() -> Option<PathBuf> {
 
 #[derive(Debug)]
 struct SftpEntry {
-    stdout_to_gateway: tokio::task::JoinHandle<()>,
+    /// The waiter joins the pump itself, before it sends the channel's `End`.
+    stdout_to_gateway: tokio::task::AbortHandle,
     stdin_from_gateway: tokio::task::JoinHandle<()>,
     /// Holds the child's spawn-gate guard: aborting it drops the guard, handing the pid back to
     /// the orphan reaper (the `kill_on_drop` child is then reaped by Tokio's background queue).
@@ -96,7 +98,8 @@ impl SftpRuntime {
     /// names (the caller resolved and admitted the user, and made their private directories).
     ///
     /// Returns the inbound sink (gateway → child stdin) the caller registers in the connection's
-    /// channel registry.
+    /// channel registry. With a `window` (`channel.output-window.v1`), the child's output waits
+    /// for the client's credits before each chunk.
     ///
     /// # Errors
     /// Returns [`ControlErrorCode::FeatureUnavailable`] if no `sftp-server` binary exists, or
@@ -107,6 +110,7 @@ impl SftpRuntime {
         cwd: &Path,
         as_user: Option<(&RunAs, &[(String, String)])>,
         out_tx: mpsc::Sender<ServerMessage>,
+        window: Option<Arc<OutputWindow>>,
     ) -> Result<mpsc::Sender<StreamPayload>, ControlError> {
         let binary = resolve_sftp_server().ok_or_else(|| {
             ControlError::new(
@@ -115,8 +119,20 @@ impl SftpRuntime {
                     .to_owned(),
             )
         })?;
+        self.open_binary(&binary, channel_id, cwd, as_user, out_tx, window)
+    }
 
-        let mut command = Command::new(&binary);
+    /// [`SftpRuntime::open`] with `binary` as the `sftp-server`.
+    fn open_binary(
+        &self,
+        binary: &Path,
+        channel_id: ChannelId,
+        cwd: &Path,
+        as_user: Option<(&RunAs, &[(String, String)])>,
+        out_tx: mpsc::Sender<ServerMessage>,
+        window: Option<Arc<OutputWindow>>,
+    ) -> Result<mpsc::Sender<StreamPayload>, ControlError> {
+        let mut command = Command::new(binary);
         command.current_dir(cwd);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
@@ -162,7 +178,8 @@ impl SftpRuntime {
             let _ = stdin.shutdown().await;
         });
 
-        // child stdout → gateway (awaited send = backpressure).
+        // child stdout → gateway (credits, when the channel has them, then the awaited send =
+        // backpressure).
         let s2g_channel = channel_id.clone();
         let s2g_out = out_tx.clone();
         let stdout_to_gateway = tokio::spawn(async move {
@@ -172,6 +189,11 @@ impl SftpRuntime {
                 match stdout.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some(window) = &window
+                            && window.spend(n).await.is_err()
+                        {
+                            break;
+                        }
                         let frame = StreamFrame::data(s2g_channel.clone(), seq, &buf[..n]);
                         seq = seq.wrapping_add(1);
                         if s2g_out.send(ServerMessage::Stream(frame)).await.is_err() {
@@ -181,14 +203,20 @@ impl SftpRuntime {
                 }
             }
         });
+        let stdout_pump = stdout_to_gateway.abort_handle();
 
-        // Reap the child and emit a final End{exit_code} on the channel.
+        // Reap the child, then, once its last reply is sent, emit a final End{exit_code} on the
+        // channel.
         let waiter_channel = channel_id.clone();
         let waiter_out = out_tx;
         let waiter = tokio::spawn(async move {
             let status = child.wait().await;
             // Reaped: hand the pid straight back to the orphan reaper.
             drop(spawned_pid);
+            // What the child wrote just before it exited is still in its pipe: the pump reads it
+            // to the end (the pipe closed with the child) and sends it before the `End`, or the
+            // client's last reply would be cut off. A close aborts the pump and this waiter both.
+            let _ = stdout_to_gateway.await;
             let exit_code = status.ok().and_then(|s| s.code());
             let end = StreamFrame::end(
                 waiter_channel,
@@ -205,7 +233,7 @@ impl SftpRuntime {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
             channel_id,
             SftpEntry {
-                stdout_to_gateway,
+                stdout_to_gateway: stdout_pump,
                 stdin_from_gateway,
                 waiter,
             },
@@ -275,7 +303,7 @@ mod tests {
             let rt = SftpRuntime::new();
             let channel = ChannelId::new("chan_sftp");
             let inbound = rt
-                .open(channel.clone(), Path::new("/tmp"), None, out_tx)
+                .open(channel.clone(), Path::new("/tmp"), None, out_tx, None)
                 .expect("sftp-server present: open should succeed");
             // Closing inbound (End) makes sftp-server exit; we should observe an End frame.
             inbound
@@ -303,7 +331,13 @@ mod tests {
         let (out_tx, _rx) = mpsc::channel::<ServerMessage>(8);
         let rt = SftpRuntime::new();
         let err = rt
-            .open(ChannelId::new("chan_sftp"), Path::new("/tmp"), None, out_tx)
+            .open(
+                ChannelId::new("chan_sftp"),
+                Path::new("/tmp"),
+                None,
+                out_tx,
+                None,
+            )
             .expect_err("should be unavailable");
         assert_eq!(err.code, ControlErrorCode::FeatureUnavailable);
     }
@@ -320,7 +354,7 @@ mod tests {
         let rt = SftpRuntime::new();
         let channel = ChannelId::new("chan_sftp_init");
         let inbound = rt
-            .open(channel.clone(), Path::new("/tmp"), None, out_tx)
+            .open(channel.clone(), Path::new("/tmp"), None, out_tx, None)
             .expect("open sftp bridge");
 
         // SSH_FXP_INIT: u32 length=5, u8 type=1 (INIT), u32 version=3.
@@ -361,5 +395,70 @@ mod tests {
         .unwrap_or(false);
         assert!(got_version, "expected SSH_FXP_VERSION; got {acc:?}");
         rt.close(&channel);
+    }
+
+    /// A child that writes its last reply and exits at once: every byte reaches the channel
+    /// before its `End`, even when the client is slow to read and the child has exited, and been
+    /// reaped, while most of the reply still waits in its pipe.
+    #[tokio::test]
+    async fn the_last_reply_written_before_the_exit_arrives_before_the_end() {
+        // Under a pipe's buffer, so the child exits without waiting for the reply to be read.
+        const TRAILER: usize = 48 * 1024;
+        let dir = tempfile::tempdir().expect("tmp");
+        let server = dir.path().join("sftp-server");
+        std::fs::write(
+            &server,
+            format!("#!/bin/sh\nhead -c {TRAILER} /dev/zero | tr '\\0' r\nexit 0\n"),
+        )
+        .expect("write the server");
+        std::fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("make it runnable");
+        let rt = SftpRuntime::new();
+        for round in 0..10 {
+            // A client that reads nothing yet: the queue's one slot is taken, so the pump holds
+            // the reply's first part and the rest stays in the pipe while the child exits.
+            let (out_tx, mut rx) = mpsc::channel::<ServerMessage>(1);
+            out_tx
+                .try_send(ServerMessage::Stream(StreamFrame::data(
+                    ChannelId::new("other"),
+                    0,
+                    b"unread".as_slice(),
+                )))
+                .expect("fill the queue");
+            let channel = ChannelId::new(format!("chan_sftp_last_{round}"));
+            let _inbound = rt
+                .open_binary(&server, channel.clone(), dir.path(), None, out_tx, None)
+                .expect("open the bridge");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let mut received = 0;
+            let end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match rx.recv().await {
+                        Some(ServerMessage::Stream(StreamFrame {
+                            channel_id,
+                            payload: StreamPayload::Data { data },
+                            ..
+                        })) if channel_id == channel => {
+                            assert!(data.as_slice().iter().all(|b| *b == b'r'));
+                            received += data.as_slice().len();
+                        }
+                        Some(ServerMessage::Stream(StreamFrame {
+                            payload: StreamPayload::End(end),
+                            ..
+                        })) => return end,
+                        Some(_) => {}
+                        None => panic!("the bridge closed without an End"),
+                    }
+                }
+            })
+            .await
+            .expect("the bridge ends");
+            assert_eq!(end.exit_code, Some(0));
+            assert_eq!(
+                received, TRAILER,
+                "round {round}: the End overtook the reply"
+            );
+            rt.close(&channel);
+        }
     }
 }

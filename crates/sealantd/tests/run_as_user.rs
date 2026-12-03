@@ -345,6 +345,7 @@ fn exec(script: String, user: Option<&str>) -> ExecArgs {
         background: false,
         capture: None,
         graceful_signal: None,
+        output_window_bytes: None,
     }
 }
 
@@ -462,6 +463,7 @@ async fn an_sftp_bridge_runs_as_the_user_it_names() {
             execution_id: None,
             cwd: None,
             user: Some(BOB.to_owned()),
+            output_window_bytes: None,
         }))
         .await)
     else {
@@ -641,6 +643,7 @@ async fn refused_everywhere(client: &mut Client, user: &str, out: &Path) -> Vec<
         execution_id: None,
         cwd: None,
         user: Some(user.to_owned()),
+        output_window_bytes: None,
     }));
     let mut messages = Vec::new();
     for command in commands {
@@ -3043,6 +3046,7 @@ async fn bound_to_bob() {
             protocol: ForwardProtocol::Tcp,
             dedicated: false,
             owner_session_id: Some(opened.session_id.clone()),
+            output_window_bytes: None,
         }))
         .await;
     let Some(CommandResult::ForwardOpened(forward)) = ok(response) else {

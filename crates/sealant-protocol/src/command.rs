@@ -184,6 +184,13 @@ pub struct ExecArgs {
     /// ([`ProcessAttached::stderr_channel_id`]) instead of mixing it into the output channel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub separate_stderr: bool,
+    /// With [`Self::attach`], pace the output channel, and a separate stderr channel, with
+    /// credits (`channel.output-window.v1`): sealantd sends at most this many bytes on each, plus
+    /// one frame, that the client has not granted back with a window update on that channel, and
+    /// waits for more. Absent or zero: no credits, as before. A daemon
+    /// without the capability ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_window_bytes: Option<u32>,
     /// Timeout after which the process is terminated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_millis: Option<u64>,
@@ -312,6 +319,12 @@ pub struct AttachSessionArgs {
     /// `None` = live tail only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_sequence: Option<u64>,
+    /// Pace this channel with credits (`channel.output-window.v1`), as
+    /// [`ExecArgs::output_window_bytes`]. Only this subscription waits for them, never the
+    /// session or its journal: one that falls behind the retained journal ends as without them. Absent or zero: no credits, as before. A daemon
+    /// without the capability ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_window_bytes: Option<u32>,
 }
 
 /// Arguments to `readSessionOutput`: a one-shot batch read of a session's durable output journal.
@@ -364,6 +377,12 @@ pub struct OpenForwardArgs {
     /// ([`ForwardOpened::bound_session_id`]), so a caller checks the echo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_session_id: Option<SessionId>,
+    /// Pace this channel's output with credits (`channel.output-window.v1`): sealantd sends at
+    /// most this many bytes, plus one frame, that the client has not granted back with a window
+    /// update on the channel, and waits for more. Absent or zero: no credits, as before. A daemon
+    /// without the capability ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_window_bytes: Option<u32>,
 }
 
 /// Arguments to `openSftp`: spawn an in-container `sftp-server` bound to a reliable channel.
@@ -381,6 +400,12 @@ pub struct OpenSftpArgs {
     /// root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Pace this channel's output with credits (`channel.output-window.v1`): sealantd sends at
+    /// most this many bytes, plus one frame, that the client has not granted back with a window
+    /// update on the channel, and waits for more. Absent or zero: no credits, as before. A daemon
+    /// without the capability ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_window_bytes: Option<u32>,
 }
 
 /// Arguments to `dotfiles.apply`: apply a person's dotfiles into their home, as their user (Mend's
@@ -703,6 +728,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lost: bool,
     },
+    /// Send this connection no more events (`events.mute.v1`): nothing on it reads them. For as
+    /// long as the connection lives; one that claims or replays the spool is refused it, and a
+    /// muted one is refused those.
+    #[serde(rename = "events.mute")]
+    EventsMute,
 }
 
 /// What a `capture.flush` waits for.
@@ -777,6 +807,7 @@ impl Command {
             Self::EventsClaimSpooled { .. } => "events.claimSpooled",
             Self::EventsAckSpooled => "events.ackSpooled",
             Self::EventsAckLive { .. } => "events.ackLive",
+            Self::EventsMute => "events.mute",
         }
     }
 
@@ -891,6 +922,7 @@ pub const METHODS: &[Method] = &[
         "events_ack_live",
         "acknowledge live events",
     ),
+    method("events.mute", "events_mute", "mute events"),
 ];
 
 /// State of a single feature kill switch.
@@ -1587,6 +1619,7 @@ mod tests {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         });
         let value = serde_json::to_value(&cmd).expect("ser");
         assert_eq!(value["cmd"], "exec");

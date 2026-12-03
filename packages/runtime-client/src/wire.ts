@@ -122,9 +122,19 @@ export interface OpenForwardOptions {
    * `boundSessionId` echoes it before relying on the binding.
    */
   ownerSessionId?: string;
+  /**
+   * For {@link SealantClient.openForward}: pace what the target sends by this channel's reader,
+   * with an output window of this many bytes, as {@link ClientOptions.outputWindowBytes} (which it
+   * overrides; `0` for none). Ignored by `openForwardConnection`, which paces its own connection.
+   */
+  outputWindowBytes?: number;
 }
 
-export function openForwardCommand(options: OpenForwardOptions, dedicated = false): CommandInit {
+export function openForwardCommand(
+  options: OpenForwardOptions,
+  dedicated = false,
+  outputWindowBytes?: number,
+): CommandInit {
   const { host, port, executionId, protocol, ownerSessionId } = options;
   return {
     case: "openForward",
@@ -136,6 +146,7 @@ export function openForwardCommand(options: OpenForwardOptions, dedicated = fals
       protocol: protocol === "udp" ? "udp" : undefined,
       dedicated: dedicated || undefined,
       ownerSessionId,
+      outputWindowBytes,
     },
   };
 }

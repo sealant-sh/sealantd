@@ -158,6 +158,7 @@ async fn a_boot_secret_split_across_writes_never_reaches_the_spool_or_a_journal(
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         }),
     )
     .await;

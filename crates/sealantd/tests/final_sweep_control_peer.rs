@@ -232,6 +232,7 @@ async fn a_final_flush_sweeps_the_relay_and_the_final_flush_asked_again_answers_
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         })
         .expect("spawn");
     capture.start(runtime.clone(), harness.process_id);

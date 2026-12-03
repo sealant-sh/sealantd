@@ -1987,6 +1987,7 @@ mod tests {
                     background: false,
                     capture: None,
                     graceful_signal: None,
+                    output_window_bytes: None,
                 }),
             ))
             .await;
@@ -2518,6 +2519,7 @@ mod tests {
             background: false,
             capture: None,
             graceful_signal: None,
+            output_window_bytes: None,
         }
     }
 

@@ -359,6 +359,12 @@ message ExecArgs {
   // With `attach`: stderr goes to a channel of its own (`ProcessAttached.stderr_channel_id`)
   // instead of sharing stdout's. A daemon without `exec.attach-stderr.v1` ignores it.
   bool separate_stderr = 15;
+  // With `attach`: credits for the output channel, and for a separate stderr channel each.
+  // Pace the channel's output with credits (`channel.output-window.v1`): the daemon sends at most
+  // this many bytes, plus one frame, that the client has not granted back with a window update
+  // on the channel, and waits for more. Absent or 0: no credits. A daemon without the capability
+  // ignores it.
+  optional uint32 output_window_bytes = 16;
 }
 
 message ExecutionStartArgs {
@@ -423,6 +429,12 @@ message AttachSessionArgs {
   // the first retained record) before live frames; data-frame `seq` values are journal sequences.
   // Absent = live tail only (no replay).
   optional uint64 from_sequence = 3;
+  // Only this subscription waits for its credits, never the session or its journal.
+  // Pace the channel's output with credits (`channel.output-window.v1`): the daemon sends at most
+  // this many bytes, plus one frame, that the client has not granted back with a window update
+  // on the channel, and waits for more. Absent or 0: no credits. A daemon without the capability
+  // ignores it.
+  optional uint32 output_window_bytes = 4;
 }
 message SignalSessionArgs { string session_id = 1; Signal signal = 2; }
 // Point a bindable mount's path at a subdirectory of its root (see ADR-0014). An empty subpath
@@ -481,13 +493,30 @@ message DetachSessionArgs { string channel_id = 1; }
 // `dedicated`: the connection carries this forward and nothing else, so the daemon stops sending
 // it events. `owner_session_id`: the forward opens only when a process of that session holds the
 // connection's far end, and `ForwardOpened.bound_session_id` echoes it.
-message OpenForwardArgs { string host = 1; uint32 port = 2; optional string execution_id = 3; optional string protocol = 4; optional bool dedicated = 5; optional string owner_session_id = 6; }
+message OpenForwardArgs {
+  string host = 1;
+  uint32 port = 2;
+  optional string execution_id = 3;
+  optional string protocol = 4;
+  optional bool dedicated = 5;
+  optional string owner_session_id = 6;
+  // Pace the channel's output with credits (`channel.output-window.v1`): the daemon sends at most
+  // this many bytes, plus one frame, that the client has not granted back with a window update
+  // on the channel, and waits for more. Absent or 0: no credits. A daemon without the capability
+  // ignores it.
+  optional uint32 output_window_bytes = 7;
+}
 message CloseForwardArgs { string channel_id = 1; }
 message OpenSftpArgs {
   optional string execution_id = 1;
   optional string cwd = 2;
   // Run the sftp-server as this user: a login name or a decimal uid, as ExecArgs.user.
   optional string user = 3;
+  // Pace the channel's output with credits (`channel.output-window.v1`): the daemon sends at most
+  // this many bytes, plus one frame, that the client has not granted back with a window update
+  // on the channel, and waits for more. Absent or 0: no credits. A daemon without the capability
+  // ignores it.
+  optional uint32 output_window_bytes = 4;
 }
 message CloseSftpArgs { string channel_id = 1; }
 
@@ -540,6 +569,9 @@ message Command {
     // `events.ackLive`: this connection, a live sink (`ClaimSpooledArgs.live_ack`), stored the
     // live events it was sent through a sequence (`events.live-ack.v1`).
     AckLiveArgs events_ack_live = 38;
+    // `events.mute`: send this connection no more events (`events.mute.v1`), for as long as it
+    // lives. Refused on a connection that claims or replays the spool, as those are on a muted one.
+    Empty events_mute = 39;
   }
 }
 
@@ -939,10 +971,12 @@ message ControlResponse {
 // A reliable byte-conduit frame: raw bytes, a flow-control credit, or a close. Carried over the same
 // length-prefixed stream as requests/responses/events, addressed by channel_id.
 //
-// Credits are not used: the daemon never sends a window update and ignores one it receives. Flow
-// control is the connection's own: the daemon's bounded queues stop reading a channel's source
-// while the peer does not read, and stop reading the connection while a channel's sink is full.
-// The message stays so an older peer that sends one still decodes.
+// Without credits, flow control is the connection's own: the daemon's bounded queues stop reading a
+// channel's source while the peer does not read, and stop reading the connection while a
+// channel's sink is full. Credits pace one channel in one direction when it opts in. The daemon
+// grants them for an attached exec's stdin (`exec.attach-stdin-window.v1`), and the client grants
+// them for a channel opened with `output_window_bytes` (`channel.output-window.v1`). A window
+// update the client sends on any other channel is ignored.
 message StreamWindowUpdate { uint64 credits = 1; }
 message StreamEnd { optional int32 exit_code = 1; optional int32 signal = 2; optional string error = 3; }
 message StreamFrame {

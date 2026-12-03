@@ -243,6 +243,7 @@ mod tests {
                 background: false,
                 capture: None,
                 graceful_signal: None,
+                output_window_bytes: None,
             }),
         ));
         let value = serde_json::to_value(&msg).expect("ser");

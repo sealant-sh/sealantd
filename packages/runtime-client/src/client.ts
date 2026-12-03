@@ -211,6 +211,9 @@ export interface AttachSessionOptions {
    * live frames; data-frame `seq` values are journal sequences. Omit for a live tail only.
    */
   fromSequence?: number | bigint;
+  /** This channel's output window, in place of {@link ClientOptions.outputWindowBytes} (`0` for
+   * none). Only the subscription waits for it: the session and its journal never do. */
+  outputWindowBytes?: number;
 }
 
 /** Options for {@link SealantClient.exec} (a subset of the wire `ExecArgs`). */
@@ -237,6 +240,23 @@ export interface ExecOptions {
    * SealantClient.request} applies the same check to any `exec` or `openSession` it sends.
    */
   secretEnv?: Array<{ key: string; value: string }>;
+  /**
+   * For {@link SealantClient.execAttached}: the output window of its channel and of
+   * `stderrChannel` each, in place of {@link ClientOptions.outputWindowBytes} (`0` for none).
+   */
+  outputWindowBytes?: number;
+}
+
+/** Options for {@link SealantClient.openSftp}. */
+export interface OpenSftpOptions {
+  executionId?: string;
+  cwd?: string;
+  /** Run the sftp-server as this user (a daemon whose capabilities name `sftp.user`; an older
+   * one ignores it). */
+  user?: string;
+  /** This channel's output window, in place of {@link ClientOptions.outputWindowBytes} (`0` for
+   * none). */
+  outputWindowBytes?: number;
 }
 
 /** Options every way of building a {@link SealantClient} takes. */
@@ -292,6 +312,22 @@ export interface ClientOptions {
    * {@link ChannelOverflowError} and the client asks sealantd to stop sending on it.
    */
   maxChannelInboundBytes?: number;
+  /**
+   * Open every output channel (an attached session, an attached exec and its stderr, a forward,
+   * SFTP) with an output window of this many bytes, on a daemon that names
+   * {@link CHANNEL_OUTPUT_WINDOW_CAPABILITY}: sealantd sends no more than this, plus one frame,
+   * ahead of the channel's reader, and the channel grants it back as it is read. A slow reader
+   * then holds back only its own channel, never the connection, and never overflows
+   * {@link maxChannelInboundBytes}. Each opener takes its own in place of this one. Omit (or `0`)
+   * for none, as on a daemon without the capability: the channel is then bounded by
+   * {@link maxChannelInboundBytes} alone.
+   */
+  outputWindowBytes?: number;
+  /**
+   * Read no events on this connection: {@link SealantClient.muteEvents} is called once it opens.
+   * For a connection that only carries requests and channels (an SSH gateway).
+   */
+  muteEvents?: boolean;
 }
 
 /** Options for {@link SealantClient.request}. */
@@ -342,6 +378,25 @@ export const EXEC_ATTACH_STDIN_WINDOW_CAPABILITY = "exec.attach-stdin-window.v1"
 
 /** The capability a daemon names when it takes {@link ExecOptions.separateStderr}. */
 export const EXEC_ATTACH_STDERR_CAPABILITY = "exec.attach-stderr.v1";
+
+/**
+ * The capability a daemon names when output channels take an output window
+ * ({@link ClientOptions.outputWindowBytes}): what it sends on one is paced by the channel's reader.
+ */
+export const CHANNEL_OUTPUT_WINDOW_CAPABILITY = "channel.output-window.v1";
+
+/** The capability a daemon names when it takes `events.mute` ({@link SealantClient.muteEvents}). */
+export const EVENTS_MUTE_CAPABILITY = "events.mute.v1";
+
+/** The largest output window the wire carries (a `uint32`). */
+const MAX_OUTPUT_WINDOW_BYTES = 2 ** 32 - 1;
+
+function checkOutputWindow(bytes: number, name: string): number {
+  if (!(Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= MAX_OUTPUT_WINDOW_BYTES)) {
+    throw new RangeError(`${name} must be an integer from 0 to ${MAX_OUTPUT_WINDOW_BYTES}, got ${bytes}`);
+  }
+  return bytes;
+}
 
 /** A connected, typed control client for one sealantd instance. */
 export class SealantClient {
@@ -402,6 +457,10 @@ export class SealantClient {
    * end, as without one. */
   #pauseGaveUp = false;
   #maxChannelInboundBytes: number;
+  /** The output window channels open with by default; 0 for none. */
+  #outputWindowBytes: number;
+  /** Events are muted: what still arrives is dropped unread. */
+  #eventsMuted = false;
   #transport: ChannelTransport;
   #drain: Drain;
   #traceContext: (() => TraceInput | undefined) | undefined;
@@ -433,12 +492,16 @@ export class SealantClient {
       throw new RangeError(`maxChannelInboundBytes must be a positive integer, got ${maxInbound}`);
     }
     this.#maxChannelInboundBytes = maxInbound;
+    this.#outputWindowBytes = checkOutputWindow(options.outputWindowBytes ?? 0, "outputWindowBytes");
     this.#drain = new Drain(stream);
     // The transport every Channel uses to mux outbound frames back over this one connection.
     this.#transport = {
       sendData: (channelId, data) => this.#sendStream(channelId, { case: "data", value: data }),
       sendEnd: (channelId, end) => {
         this.#sendStream(channelId, { case: "end", value: end ?? {} });
+      },
+      sendWindow: (channelId, credits) => {
+        this.#sendStream(channelId, { case: "windowUpdate", value: { credits: BigInt(credits) } });
       },
       drained: () => this.#drain.wait(),
       // The connection is shared: pausing it for one slow channel would hold back every other
@@ -449,6 +512,7 @@ export class SealantClient {
       overflowed: (channelId) => this.#stopOverflowed(channelId),
     };
     this.#attach(stream);
+    if (options.muteEvents) this.muteEvents().catch(() => {});
     if (liveness !== Infinity) {
       this.#liveness = setInterval(() => this.#checkAlive(liveness), Math.ceil(liveness / 2));
       this.#liveness.unref();
@@ -540,6 +604,8 @@ export class SealantClient {
           requestTimeoutMs: options.requestTimeoutMs,
           onEventsLagged: options.onEventsLagged,
           maxChannelInboundBytes: options.maxChannelInboundBytes,
+          outputWindowBytes: options.outputWindowBytes,
+          muteEvents: options.muteEvents,
         }),
         child,
       };
@@ -656,13 +722,20 @@ export class SealantClient {
     return this.#openChannel(channelId, undefined);
   }
 
-  /** {@link openChannel}, noting how sealantd closes the channel should it overflow. */
-  #openChannel(channelId: string, close: CommandInit | undefined, writable = true): Channel {
+  /** {@link openChannel}, noting how sealantd closes the channel should it overflow, and the
+   * output window it was opened with. */
+  #openChannel(
+    channelId: string,
+    close: CommandInit | undefined,
+    writable = true,
+    outputWindowBytes?: number,
+  ): Channel {
     const existing = this.#channels.get(channelId);
     if (existing) return existing;
     const channel = new Channel(channelId, this.#transport, {
       maxInboundBytes: this.#maxChannelInboundBytes,
       writable,
+      outputWindowBytes,
     });
     this.#channels.set(channelId, channel);
     this.#discarding.delete(channelId);
@@ -776,6 +849,34 @@ export class SealantClient {
       this.#capabilities = undefined;
       return false;
     }
+  }
+
+  /** The output window to open a channel with: `requested`, or the client's default, when the
+   * daemon takes one; `undefined` for none. */
+  async #outputWindow(requested: number | undefined): Promise<number | undefined> {
+    const bytes = checkOutputWindow(requested ?? this.#outputWindowBytes, "outputWindowBytes");
+    if (bytes === 0) return undefined;
+    return (await this.#supports(CHANNEL_OUTPUT_WINDOW_CAPABILITY)) ? bytes : undefined;
+  }
+
+  /**
+   * Read no more events on this connection. The client drops every event that still arrives,
+   * at once and unread, and {@link SealantClient.events} ends; on a daemon that names
+   * {@link EVENTS_MUTE_CAPABILITY}, sealantd also stops sending them, so the connection carries
+   * none. Resolves with whether sealantd did. For as long as the connection lives. A connection
+   * that claimed or replayed the spool reads its events, and sealantd refuses it.
+   */
+  async muteEvents(options: RequestOptions = {}): Promise<boolean> {
+    this.#eventsMuted = true;
+    this.#eventQueue = [];
+    this.#queuedEvents = 0;
+    this.#queuedEventBytes = 0;
+    for (const waiter of this.#eventWaiters.splice(0)) {
+      waiter.resolve({ value: undefined, done: true });
+    }
+    if (!(await this.#supports(EVENTS_MUTE_CAPABILITY))) return false;
+    okResult(await this.request({ case: "eventsMute", value: {} }, options));
+    return true;
   }
 
   async health(): Promise<HealthReport> {
@@ -967,6 +1068,7 @@ export class SealantClient {
   ): Promise<{ result: StreamAttached; channel: Channel }> {
     const options: AttachSessionOptions =
       typeof modeOrOptions === "object" ? modeOrOptions : { mode: modeOrOptions };
+    const outputWindowBytes = await this.#outputWindow(options.outputWindowBytes);
     const result = resultValue(
       okResult(
         await this.request({
@@ -976,6 +1078,7 @@ export class SealantClient {
             mode: options.mode ?? AttachMode.INTERACTIVE,
             fromSequence:
               options.fromSequence === undefined ? undefined : BigInt(options.fromSequence),
+            outputWindowBytes,
           },
         }),
       ),
@@ -984,7 +1087,12 @@ export class SealantClient {
     const { channelId } = result;
     return {
       result,
-      channel: this.#openChannel(channelId, { case: "detachSession", value: { channelId } }),
+      channel: this.#openChannel(
+        channelId,
+        { case: "detachSession", value: { channelId } },
+        true,
+        outputWindowBytes,
+      ),
     };
   }
 
@@ -1003,14 +1111,20 @@ export class SealantClient {
   async openForward(
     options: OpenForwardOptions,
   ): Promise<{ result: ForwardOpened; channel: Channel }> {
+    const outputWindowBytes = await this.#outputWindow(options.outputWindowBytes);
     const result = resultValue(
-      okResult(await this.request(openForwardCommand(options))),
+      okResult(await this.request(openForwardCommand(options, false, outputWindowBytes))),
       "forwardOpened",
     ) as ForwardOpened;
     const { channelId } = result;
     return {
       result,
-      channel: this.#openChannel(channelId, { case: "closeForward", value: { channelId } }),
+      channel: this.#openChannel(
+        channelId,
+        { case: "closeForward", value: { channelId } },
+        true,
+        outputWindowBytes,
+      ),
     };
   }
 
@@ -1024,19 +1138,22 @@ export class SealantClient {
     this.#discarding.delete(channelId);
   }
 
-  /**
-   * Open an SFTP subsystem channel as a multiplexed byte channel. With `user`, the sftp-server runs
-   * as that user (a daemon whose capabilities name `sftp.user`; an older one ignores it).
-   */
-  async openSftp(options: { executionId?: string; cwd?: string; user?: string } = {}): Promise<{
+  /** Open an SFTP subsystem channel as a multiplexed byte channel ({@link OpenSftpOptions}). */
+  async openSftp(options: OpenSftpOptions = {}): Promise<{
     result: SftpOpened;
     channel: Channel;
   }> {
+    const outputWindowBytes = await this.#outputWindow(options.outputWindowBytes);
     const result = resultValue(
       okResult(
         await this.request({
           case: "openSftp",
-          value: { executionId: options.executionId, cwd: options.cwd, user: options.user },
+          value: {
+            executionId: options.executionId,
+            cwd: options.cwd,
+            user: options.user,
+            outputWindowBytes,
+          },
         }),
       ),
       "sftpOpened",
@@ -1044,7 +1161,12 @@ export class SealantClient {
     const { channelId } = result;
     return {
       result,
-      channel: this.#openChannel(channelId, { case: "closeSftp", value: { channelId } }),
+      channel: this.#openChannel(
+        channelId,
+        { case: "closeSftp", value: { channelId } },
+        true,
+        outputWindowBytes,
+      ),
     };
   }
 
@@ -1076,6 +1198,7 @@ export class SealantClient {
     const stdin = options.stdin ?? false;
     // Asked beside the exec; frames that come first wait for the channel.
     const feedsStdin = stdin ? this.#supports(EXEC_ATTACH_STDIN_CAPABILITY) : Promise.resolve(false);
+    const outputWindowBytes = await this.#outputWindow(options.outputWindowBytes);
     const result = resultValue(
       okResult(
         await this.request({
@@ -1093,6 +1216,7 @@ export class SealantClient {
             attach: true,
             separateStderr: options.separateStderr ?? false,
             secretEnv: options.secretEnv ?? [],
+            outputWindowBytes,
           },
         }),
       ),
@@ -1101,10 +1225,12 @@ export class SealantClient {
     const { stderrChannelId } = result;
     return {
       result,
-      channel: this.#openChannel(result.channelId, undefined, await feedsStdin),
+      channel: this.#openChannel(result.channelId, undefined, await feedsStdin, outputWindowBytes),
       ...(stderrChannelId === undefined
         ? {}
-        : { stderrChannel: this.#openChannel(stderrChannelId, undefined, false) }),
+        : {
+            stderrChannel: this.#openChannel(stderrChannelId, undefined, false, outputWindowBytes),
+          }),
     };
   }
 
@@ -1258,6 +1384,7 @@ export class SealantClient {
         return this;
       },
       next(): Promise<IteratorResult<EventEnvelope>> {
+        if (self.#eventsMuted) return Promise.resolve({ value: undefined, done: true });
         const queued = self.#eventQueue.shift();
         if (queued?.kind === "event") {
           self.#queuedEvents -= 1;
@@ -1408,6 +1535,7 @@ export class SealantClient {
   }
 
   #emitEvent(event: EventEnvelope): void {
+    if (this.#eventsMuted) return;
     const before = this.#lastSequence;
     this.#lastSequence = event.sequence;
     const waiter = this.#eventWaiters.shift();
@@ -1415,11 +1543,13 @@ export class SealantClient {
       waiter.resolve({ value: event, done: false });
       return;
     }
+    // A full queue drops the event whatever its size: never encoded just to be dropped.
+    if (this.#queuedEvents >= this.#maxQueuedEvents) {
+      this.#gap("client", 1n, before);
+      return;
+    }
     const bytes = toBinary(EventEnvelopeSchema, event).byteLength;
-    if (
-      this.#queuedEvents < this.#maxQueuedEvents &&
-      this.#queuedEventBytes + bytes <= this.#maxQueuedEventBytes
-    ) {
+    if (this.#queuedEventBytes + bytes <= this.#maxQueuedEventBytes) {
       this.#eventQueue.push({ kind: "event", event, bytes });
       this.#queuedEvents += 1;
       this.#queuedEventBytes += bytes;
@@ -1430,6 +1560,7 @@ export class SealantClient {
 
   /** sealantd says this connection fell behind its events. */
   #onLagged(lagged: EventsLagged): void {
+    if (this.#eventsMuted) return;
     // Events were lost even when every critical one was re-sent.
     this.#lostSinceLiveAck = true;
     try {

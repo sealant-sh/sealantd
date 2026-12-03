@@ -18,3 +18,4 @@ tracing = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
+tokio = { workspace = true }

@@ -221,6 +221,7 @@ async fn main() -> ExitCode {
                 background: false,
                 capture: None,
                 graceful_signal: None,
+                output_window_bytes: None,
             }),
             wait,
         ),

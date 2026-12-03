@@ -40,6 +40,7 @@ fn exec_args(executable: &str, args: &[&str]) -> ExecArgs {
         background: false,
         capture: None,
         graceful_signal: None,
+        output_window_bytes: None,
     }
 }
 
@@ -452,6 +453,7 @@ async fn in_process_attach_streams_pty_output_over_channel() {
                 from_sequence: None,
                 session_id: session_id.clone(),
                 mode: AttachMode::Interactive,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -559,6 +561,7 @@ async fn in_process_open_forward_loopback_echo() {
                 protocol: ForwardProtocol::default(),
                 dedicated: false,
                 owner_session_id: None,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -655,6 +658,7 @@ async fn in_process_forward_stops_reading_the_target_when_the_client_stops() {
                 protocol: ForwardProtocol::default(),
                 dedicated: false,
                 owner_session_id: None,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -728,6 +732,7 @@ async fn open_forward_on(
                 protocol: ForwardProtocol::default(),
                 dedicated,
                 owner_session_id: None,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -852,6 +857,7 @@ async fn in_process_closing_the_connection_cancels_a_hanging_dial() {
                 protocol: ForwardProtocol::default(),
                 dedicated: true,
                 owner_session_id: None,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -918,6 +924,7 @@ async fn in_process_open_forward_allowed_when_feature_off() {
                 protocol: ForwardProtocol::default(),
                 dedicated: false,
                 owner_session_id: None,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -979,6 +986,7 @@ async fn in_process_connection_drop_tears_down_attachment() {
                 from_sequence: None,
                 session_id: session_id.clone(),
                 mode: AttachMode::Interactive,
+                output_window_bytes: None,
             }),
         ),
     )
@@ -1115,6 +1123,7 @@ async fn in_process_idle_forward_torn_down_on_connection_drop() {
                 protocol: ForwardProtocol::default(),
                 dedicated: false,
                 owner_session_id: None,
+                output_window_bytes: None,
             }),
         ),
     )
