@@ -7,7 +7,7 @@ import { Duplex } from "node:stream";
 import { Buffer } from "node:buffer";
 
 import { fromBinary } from "@bufbuild/protobuf";
-import { Effect } from "effect";
+import { Effect, Tracer } from "effect";
 
 import { SECRET_ENV_CAPABILITY, SealantClient } from "@sealant/runtime-client";
 import { effectTraceContext } from "@sealant/runtime-client/effect";
@@ -162,6 +162,29 @@ test("effectTraceContext gives the calling fiber's span", async () => {
     await client.health();
     assert.equal(daemon.requests[1]?.trace, undefined);
     assert.equal(daemon.requests[2]?.trace, undefined);
+  } finally {
+    client.close();
+  }
+});
+
+test("effectTraceContext sends nothing while the fiber disables propagation", async () => {
+  const daemon = new FakeDaemon();
+  const client = SealantClient.fromStream(daemon, { traceContext: effectTraceContext });
+  try {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* Effect.tryPromise(() => client.health());
+        yield* Effect.tryPromise(() => client.health()).pipe(
+          Effect.provideService(Tracer.DisablePropagation, true),
+        );
+        yield* Effect.tryPromise(() => client.health());
+      }).pipe(Effect.withSpan("test.disabled")),
+    );
+    const [before, disabled, after] = daemon.requests;
+    assert.match(before?.trace?.traceparent ?? "", /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+    assert.equal(disabled?.trace, undefined);
+    // Only the fiber that disabled it sends nothing: the span is sent again once it is done.
+    assert.equal(after?.trace?.traceparent, before?.trace?.traceparent);
   } finally {
     client.close();
   }

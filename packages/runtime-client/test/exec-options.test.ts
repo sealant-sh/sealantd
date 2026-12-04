@@ -1,6 +1,7 @@
-// `env` and `user` on `exec` and `execAttached`: both reach the wire `ExecArgs`, and the real
-// daemon runs the process with the variables and checks the user, so an attached exec (paced by
-// its output window) can stand in for a raw `exec` request that names them.
+// `env` and `user` on `exec` and `execAttached`, and `user` on `openSession`: each reaches the wire
+// args, and the real daemon runs the process with the variables and checks the user, so an
+// attached exec (paced by its output window) can stand in for a raw `exec` request that names
+// them, and `openSession` for a raw one that names a user.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -44,7 +45,9 @@ class FakeDaemon extends Duplex {
           ? ({ case: "processAttached", value: { processId: "proc_1", pid: 7, pgid: 7, channelId: "ch_1" } } as const)
           : command?.case === "exec"
             ? ({ case: "execAccepted", value: { processId: "proc_1" } } as const)
-            : ({ case: "capabilities", value: { supports: [] } } as const);
+            : command?.case === "openSession"
+              ? ({ case: "sessionOpened", value: { sessionId: "sess_1" } } as const)
+              : ({ case: "capabilities", value: { supports: [] } } as const);
       const response = create(ServerMessageSchema, {
         message: {
           case: "response",
@@ -98,6 +101,21 @@ test("exec and execAttached send env and user, and nothing when not given", asyn
   }
 });
 
+test("openSession sends user, and nothing when not given", async () => {
+  const daemon = new FakeDaemon();
+  const client = SealantClient.fromStream(daemon);
+  try {
+    await client.openSession({ cols: 80, rows: 24, user: "dev" });
+    await client.openSession({ cols: 80, rows: 24 });
+    const users = daemon.requests.flatMap((r) =>
+      r.command?.command.case === "openSession" ? [r.command.command.value.user] : [],
+    );
+    assert.deepEqual(users, ["dev", undefined]);
+  } finally {
+    client.close();
+  }
+});
+
 const here = dirname(fileURLToPath(import.meta.url));
 const binPath = join(resolve(here, "../../.."), "target", "debug", "sealantd");
 
@@ -119,11 +137,12 @@ async function withDaemon(body: (client: SealantClient) => Promise<void>): Promi
   }
 }
 
-test("the daemon checks the user an exec and an attached exec name", { timeout: 60000 }, () =>
+test("the daemon checks the user an exec, an attached exec and a session name", { timeout: 60000 }, () =>
   withDaemon(async (client) => {
     // The daemon refuses root by name: proof the user reached it, without running as root.
     await assert.rejects(client.exec({ executable: "/bin/true", user: "root" }), /root/);
     await assert.rejects(client.execAttached({ executable: "/bin/true", user: "root" }), /root/);
+    await assert.rejects(client.openSession({ cols: 80, rows: 24, user: "root" }), /root/);
     // Without a user the same exec runs.
     const plain = await client.execAttached({ executable: "/bin/true" });
     const exit = await plain.channel.closed;
