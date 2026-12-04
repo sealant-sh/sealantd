@@ -220,6 +220,9 @@ export interface OpenSessionOptions {
   term?: string;
   /** Execution to associate the session with. */
   executionId?: string;
+  /** Run the leader as this user, a login name or a decimal uid (a daemon whose capabilities name
+   * `exec.user`; an older one ignores it). */
+  user?: string;
   /**
    * How the leader is wired. `PTY` (default) allocates a pseudoterminal — interactive shells and
    * TUIs. `PIPE` gives the leader plain stdio pipes and no tty — the shape for processes that
@@ -374,7 +377,10 @@ export interface ClientOptions {
   muteEvents?: boolean;
 }
 
-/** Options for {@link SealantClient.request}. */
+/**
+ * Options for {@link SealantClient.request}, which every method that sends a request takes last.
+ * Aborting a channel opener's signal before its answer comes closes the channel it opened.
+ */
 export interface RequestOptions {
   /** This request's trace context, in place of the client's {@link ClientOptions.traceContext}. */
   trace?: TraceInput;
@@ -846,7 +852,13 @@ export class SealantClient {
    * finishes as if its channel had no window.
    */
   #liftWindow(channelId: string): void {
-    if (!this.#windowedExecs.delete(channelId) || this.#closed) return;
+    if (this.#windowedExecs.delete(channelId)) this.#grantAll(channelId);
+  }
+
+  /** Grant a channel all it could send. sealantd ignores credits for a channel with no output
+   * window. */
+  #grantAll(channelId: string): void {
+    if (this.#closed) return;
     try {
       this.#sendStream(channelId, { case: "windowUpdate", value: { credits: UNLIMITED_CREDITS } });
     } catch {
@@ -902,11 +914,17 @@ export class SealantClient {
         close = { case: "closeSftp", value: { channelId } };
         break;
       case "processAttached":
+        // An exec has no close, and one opened with an output window waits for credits nobody
+        // here will grant: lift its windows, as for an attached exec's channel closed here.
         channelId = result.value.channelId;
         if (result.value.stderrChannelId !== undefined) {
           this.#discard(result.value.stderrChannelId);
+          this.#grantAll(result.value.stderrChannelId);
         }
-        break;
+        if (this.#channels.has(channelId)) return;
+        this.#discard(channelId);
+        this.#grantAll(channelId);
+        return;
       default:
         return;
     }
@@ -962,27 +980,36 @@ export class SealantClient {
     return true;
   }
 
-  async health(): Promise<HealthReport> {
-    return resultValue(okResult(await this.request({ case: "runtimeHealth", value: {} })), "health") as HealthReport;
+  async health(options: RequestOptions = {}): Promise<HealthReport> {
+    return resultValue(
+      okResult(await this.request({ case: "runtimeHealth", value: {} }, options)),
+      "health",
+    ) as HealthReport;
   }
 
-  async getCapabilities(): Promise<Capabilities> {
+  async getCapabilities(options: RequestOptions = {}): Promise<Capabilities> {
     return resultValue(
-      okResult(await this.request({ case: "runtimeGetCapabilities", value: {} })),
+      okResult(await this.request({ case: "runtimeGetCapabilities", value: {} }, options)),
       "capabilities",
     ) as Capabilities;
   }
 
-  async getMetrics(): Promise<RuntimeMetrics> {
-    return resultValue(okResult(await this.request({ case: "getRuntimeMetrics", value: {} })), "metrics") as RuntimeMetrics;
+  async getMetrics(options: RequestOptions = {}): Promise<RuntimeMetrics> {
+    return resultValue(
+      okResult(await this.request({ case: "getRuntimeMetrics", value: {} }, options)),
+      "metrics",
+    ) as RuntimeMetrics;
   }
 
-  async listProcesses(executionId?: string): Promise<ProcessList> {
+  async listProcesses(executionId?: string, options: RequestOptions = {}): Promise<ProcessList> {
     const value = executionId === undefined ? {} : { executionId };
-    return resultValue(okResult(await this.request({ case: "listProcesses", value })), "processList") as ProcessList;
+    return resultValue(
+      okResult(await this.request({ case: "listProcesses", value }, options)),
+      "processList",
+    ) as ProcessList;
   }
 
-  async exec(options: ExecOptions): Promise<ExecAccepted> {
+  async exec(options: ExecOptions, request: RequestOptions = {}): Promise<ExecAccepted> {
     const result = okResult(
       await this.request({
         case: "exec",
@@ -1001,7 +1028,7 @@ export class SealantClient {
           background: options.background ?? false,
           secretEnv: options.secretEnv ?? [],
         },
-      }),
+      }, request),
     );
     return resultValue(result, "execAccepted") as ExecAccepted;
   }
@@ -1019,6 +1046,7 @@ export class SealantClient {
   async writeStdin(
     target: string | { processId: string } | { sessionId: string },
     data: Uint8Array,
+    options: RequestOptions = {},
   ): Promise<void> {
     const value =
       typeof target === "string"
@@ -1026,19 +1054,23 @@ export class SealantClient {
         : "sessionId" in target
           ? { sessionId: target.sessionId, data }
           : { processId: target.processId, data };
-    okResult(await this.request({ case: "writeStdin", value }));
+    okResult(await this.request({ case: "writeStdin", value }, options));
   }
 
   /**
    * Convenience for the gateway's interactive path: deliver `data` to a PTY session's input by
    * `sessionId`. Equivalent to `writeStdin({ sessionId }, data)`.
    */
-  async writeSessionInput(sessionId: string, data: Uint8Array): Promise<void> {
-    okResult(await this.request({ case: "writeStdin", value: { sessionId, data } }));
+  async writeSessionInput(
+    sessionId: string,
+    data: Uint8Array,
+    options: RequestOptions = {},
+  ): Promise<void> {
+    okResult(await this.request({ case: "writeStdin", value: { sessionId, data } }, options));
   }
 
-  async signalProcess(processId: string, signal: number): Promise<void> {
-    okResult(await this.request({ case: "signalProcess", value: { processId, signal } }));
+  async signalProcess(processId: string, signal: number, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "signalProcess", value: { processId, signal } }, options));
   }
 
   /**
@@ -1046,13 +1078,13 @@ export class SealantClient {
    * `wt-<id>`, or `/workspace/repos/<name>` at a sibling repository's worktree. An empty subpath
    * unbinds. The daemon records the bind and re-applies it when it restarts in the same container.
    */
-  async bindMount(mountPath: string, subpath: string): Promise<void> {
-    okResult(await this.request({ case: "bindMount", value: { mountPath, subpath } }));
+  async bindMount(mountPath: string, subpath: string, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "bindMount", value: { mountPath, subpath } }, options));
   }
 
-  async shutdown(graceMillis?: number): Promise<void> {
+  async shutdown(graceMillis?: number, options: RequestOptions = {}): Promise<void> {
     const value = graceMillis === undefined ? {} : { graceMillis: BigInt(graceMillis) };
-    okResult(await this.request({ case: "runtimeGracefulShutdown", value }));
+    okResult(await this.request({ case: "runtimeGracefulShutdown", value }, options));
   }
 
   // ===================== channel multiplexing =====================
@@ -1064,7 +1096,10 @@ export class SealantClient {
   // ===================== interactive sessions =====================
 
   /** Open an interactive PTY session (arbitrary command or the default shell). */
-  async openSession(options: OpenSessionOptions): Promise<SessionOpened> {
+  async openSession(
+    options: OpenSessionOptions,
+    request: RequestOptions = {},
+  ): Promise<SessionOpened> {
     return resultValue(
       okResult(
         await this.request({
@@ -1078,11 +1113,12 @@ export class SealantClient {
             rows: options.rows,
             term: options.term,
             executionId: options.executionId,
+            user: options.user,
             mode: options.mode ?? SessionMode.PTY,
             secretEnv: options.secretEnv ?? [],
             paceOutput: options.paceOutput ?? false,
           },
-        }),
+        }, request),
       ),
       "sessionOpened",
     ) as SessionOpened;
@@ -1092,26 +1128,31 @@ export class SealantClient {
    * Close a session: hang up a running session's terminal (SIGHUP), or drop an exited session's
    * retained tombstone (and its journal).
    */
-  async closeSession(sessionId: string): Promise<void> {
-    okResult(await this.request({ case: "closeSession", value: { sessionId } }));
+  async closeSession(sessionId: string, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "closeSession", value: { sessionId } }, options));
   }
 
   /** Resize a running session's PTY. */
-  async resizePty(sessionId: string, cols: number, rows: number): Promise<void> {
-    okResult(await this.request({ case: "resizePty", value: { sessionId, cols, rows } }));
+  async resizePty(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    options: RequestOptions = {},
+  ): Promise<void> {
+    okResult(await this.request({ case: "resizePty", value: { sessionId, cols, rows } }, options));
   }
 
   /** List sessions: running first, then retained exited tombstones (state + exit code). */
-  async listSessions(): Promise<SessionList> {
+  async listSessions(options: RequestOptions = {}): Promise<SessionList> {
     return resultValue(
-      okResult(await this.request({ case: "listSessions", value: {} })),
+      okResult(await this.request({ case: "listSessions", value: {} }, options)),
       "sessionList",
     ) as SessionList;
   }
 
   /** Deliver a signal (e.g. SIGINT/SIGTERM) to a running session's process group. */
-  async signalSession(sessionId: string, signal: Signal): Promise<void> {
-    okResult(await this.request({ case: "signalSession", value: { sessionId, signal } }));
+  async signalSession(sessionId: string, signal: Signal, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "signalSession", value: { sessionId, signal } }, options));
   }
 
   /**
@@ -1123,6 +1164,7 @@ export class SealantClient {
     sessionId: string,
     fromSequence: number | bigint,
     maxBytes?: number | bigint,
+    options: RequestOptions = {},
   ): Promise<SessionOutput> {
     return resultValue(
       okResult(
@@ -1133,7 +1175,7 @@ export class SealantClient {
             fromSequence: BigInt(fromSequence),
             maxBytes: maxBytes === undefined ? undefined : BigInt(maxBytes),
           },
-        }),
+        }, options),
       ),
       "sessionOutput",
     ) as SessionOutput;
@@ -1151,6 +1193,7 @@ export class SealantClient {
   async attachSession(
     sessionId: string,
     modeOrOptions: AttachMode | AttachSessionOptions = AttachMode.INTERACTIVE,
+    request: RequestOptions = {},
   ): Promise<{ result: StreamAttached; channel: Channel }> {
     const options: AttachSessionOptions =
       typeof modeOrOptions === "object" ? modeOrOptions : { mode: modeOrOptions };
@@ -1166,7 +1209,7 @@ export class SealantClient {
               options.fromSequence === undefined ? undefined : BigInt(options.fromSequence),
             outputWindowBytes,
           },
-        }),
+        }, request),
       ),
       "streamAttached",
     ) as StreamAttached;
@@ -1183,8 +1226,8 @@ export class SealantClient {
   }
 
   /** Detach a previously attached session channel and tear down its local {@link Channel}. */
-  async detachSession(channelId: string): Promise<void> {
-    okResult(await this.request({ case: "detachSession", value: { channelId } }));
+  async detachSession(channelId: string, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "detachSession", value: { channelId } }, options));
     // Explicit teardown command: fully close the local channel, don't leave inbound half-open.
     // sealantd sends nothing more for it, so nothing is closed or dropped twice.
     this.#closers.delete(channelId);
@@ -1196,10 +1239,11 @@ export class SealantClient {
    * forward that holds back its producer, use {@link openForwardConnection} instead. */
   async openForward(
     options: OpenForwardOptions,
+    request: RequestOptions = {},
   ): Promise<{ result: ForwardOpened; channel: Channel }> {
     const outputWindowBytes = await this.#outputWindow(options.outputWindowBytes);
     const result = resultValue(
-      okResult(await this.request(openForwardCommand(options, false, outputWindowBytes))),
+      okResult(await this.request(openForwardCommand(options, false, outputWindowBytes), request)),
       "forwardOpened",
     ) as ForwardOpened;
     const { channelId } = result;
@@ -1215,8 +1259,8 @@ export class SealantClient {
   }
 
   /** Close a forward channel and tear down its local {@link Channel}. */
-  async closeForward(channelId: string): Promise<void> {
-    okResult(await this.request({ case: "closeForward", value: { channelId } }));
+  async closeForward(channelId: string, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "closeForward", value: { channelId } }, options));
     // Explicit teardown command: fully close the local channel, don't leave inbound half-open.
     // sealantd sends nothing more for it, so nothing is closed or dropped twice.
     this.#closers.delete(channelId);
@@ -1225,7 +1269,7 @@ export class SealantClient {
   }
 
   /** Open an SFTP subsystem channel as a multiplexed byte channel ({@link OpenSftpOptions}). */
-  async openSftp(options: OpenSftpOptions = {}): Promise<{
+  async openSftp(options: OpenSftpOptions = {}, request: RequestOptions = {}): Promise<{
     result: SftpOpened;
     channel: Channel;
   }> {
@@ -1240,7 +1284,7 @@ export class SealantClient {
             user: options.user,
             outputWindowBytes,
           },
-        }),
+        }, request),
       ),
       "sftpOpened",
     ) as SftpOpened;
@@ -1257,8 +1301,8 @@ export class SealantClient {
   }
 
   /** Close an SFTP channel and tear down its local {@link Channel}. */
-  async closeSftp(channelId: string): Promise<void> {
-    okResult(await this.request({ case: "closeSftp", value: { channelId } }));
+  async closeSftp(channelId: string, options: RequestOptions = {}): Promise<void> {
+    okResult(await this.request({ case: "closeSftp", value: { channelId } }, options));
     // Explicit teardown command: fully close the local channel, don't leave inbound half-open.
     // sealantd sends nothing more for it, so nothing is closed or dropped twice.
     this.#closers.delete(channelId);
@@ -1285,6 +1329,7 @@ export class SealantClient {
    */
   async execAttached(
     options: ExecOptions,
+    request: RequestOptions = {},
   ): Promise<{ result: ProcessAttached; channel: Channel; stderrChannel?: Channel }> {
     const stdin = options.stdin ?? false;
     // Asked beside the exec; frames that come first wait for the channel.
@@ -1311,7 +1356,7 @@ export class SealantClient {
             secretEnv: options.secretEnv ?? [],
             outputWindowBytes,
           },
-        }),
+        }, request),
       ),
       "processAttached",
     ) as ProcessAttached;
