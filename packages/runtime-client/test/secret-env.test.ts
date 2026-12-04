@@ -94,9 +94,10 @@ test("secretEnv is never sent to a daemon that does not name the capability", as
       client.request({ case: "openSession", value: { cols: 80, rows: 24, secretEnv } }),
       /secret-env/,
     );
+    // Its capabilities are asked once, however many calls carry secretEnv.
     assert.deepEqual(
       old.requests.map((r) => r.command?.command.case),
-      Array(4).fill("runtimeGetCapabilities"),
+      ["runtimeGetCapabilities"],
     );
     // Without secretEnv nothing is asked first.
     await client.exec({ executable: "/bin/true" });
@@ -109,9 +110,14 @@ test("secretEnv is never sent to a daemon that does not name the capability", as
   const supported = SealantClient.fromStream(current);
   try {
     await supported.exec({ executable: "/bin/true", secretEnv });
+    await supported.exec({ executable: "/bin/true", secretEnv });
     const sent = current.requests.at(-1)?.command?.command;
     assert.equal(sent?.case, "exec");
     assert.equal(sent?.case === "exec" ? sent.value.secretEnv[0]?.value : undefined, VALUE);
+    assert.deepEqual(
+      current.requests.map((r) => r.command?.command.case),
+      ["runtimeGetCapabilities", "exec", "exec"],
+    );
   } finally {
     supported.close();
   }

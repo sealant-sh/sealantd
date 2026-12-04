@@ -69,8 +69,9 @@ pub struct SessionEntry {
     pub io: LeaderIo,
     /// Associated execution, when any.
     pub execution_id: Option<ExecutionId>,
-    /// Dropping a sender cancels only that channel's journal subscription, even during a send.
-    attached: Mutex<HashMap<ChannelId, oneshot::Sender<()>>>,
+    /// Dropping a sender cancels only that channel's journal subscription, even during a send,
+    /// and ends it silently (a detach). Sending [`Ended`] ends it with an `End` that says why.
+    attached: Mutex<HashMap<ChannelId, oneshot::Sender<Ended>>>,
     /// Wakes journal subscribers after an append or exit. A journal write failure is sticky.
     output_changed: watch::Sender<Option<String>>,
     /// The durable, redacted output journal (the reattach/scrollback read surface).
@@ -264,6 +265,37 @@ impl SessionEntry {
 /// Cap on retained exited-session tombstones; the oldest is evicted (journal files deleted).
 const MAX_FINISHED_SESSIONS: usize = 128;
 
+/// Why the daemon ended an output subscription its client did not detach: the error its `End`
+/// carries.
+#[derive(Debug, Clone, Copy)]
+struct Ended(&'static str);
+
+/// A finished session's tombstone was evicted past [`MAX_FINISHED_SESSIONS`].
+const EVICTED: Ended = Ended("session output journal evicted");
+
+/// A finished session was closed, which drops its tombstone and journal.
+const REMOVED: Ended = Ended("session closed; its output journal was removed");
+
+/// Drop a finished session's tombstone: end each subscription still reading its journal with
+/// `why`, then delete the journal's files.
+fn drop_tombstone(entry: &SessionEntry, why: Ended) {
+    let attached: Vec<_> = entry
+        .attached
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, cancel)| cancel)
+        .collect();
+    for cancel in attached {
+        let _ = cancel.send(why);
+    }
+    entry
+        .journal
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_files();
+}
+
 /// Thread-safe registry of interactive sessions.
 ///
 /// Running sessions live in `running`; when a leader exits its entry moves to `finished` as a
@@ -318,17 +350,7 @@ impl SessionRegistry {
         let mut finished = self.lock_finished();
         finished.push(entry.clone());
         if finished.len() > MAX_FINISHED_SESSIONS {
-            let evicted = finished.remove(0);
-            evicted
-                .attached
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            evicted
-                .journal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove_files();
+            drop_tombstone(&finished.remove(0), EVICTED);
         }
         Some(entry)
     }
@@ -339,17 +361,7 @@ impl SessionRegistry {
         let Some(pos) = finished.iter().position(|e| &e.session_id == id) else {
             return false;
         };
-        let removed = finished.remove(pos);
-        removed
-            .attached
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        removed
-            .journal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_files();
+        drop_tombstone(&finished.remove(pos), REMOVED);
         true
     }
 
@@ -874,6 +886,24 @@ impl SessionRuntime {
         from_sequence: Option<u64>,
         window: Option<Arc<OutputWindow>>,
     ) -> Result<AttachCursor, ControlError> {
+        self.attach_tracked(session_id, channel_id, out_tx, from_sequence, window, None)
+            .await
+    }
+
+    /// [`SessionRuntime::attach`], dropping `ended`, when given, once the subscription is over
+    /// for good: its `End` sent, or its detach, its connection or its session's removal ended it.
+    ///
+    /// # Errors
+    /// As [`SessionRuntime::attach`].
+    pub async fn attach_tracked(
+        &self,
+        session_id: &SessionId,
+        channel_id: ChannelId,
+        out_tx: mpsc::Sender<ServerMessage>,
+        from_sequence: Option<u64>,
+        window: Option<Arc<OutputWindow>>,
+        ended: Option<oneshot::Sender<()>>,
+    ) -> Result<AttachCursor, ControlError> {
         let entry = self
             .registry
             .get(session_id)
@@ -904,22 +934,37 @@ impl SessionRuntime {
                 window: window.as_deref(),
                 reader,
             };
-            tokio::select! {
+            let removed = tokio::select! {
                 biased;
-                _ = &mut cancelled => {}
-                _ = out_tx.closed() => {}
-                () = follow_journal(&entry, subscription, cursor, changed) => {}
-            }
+                // A detach drops the sender: the client asked, and hears nothing more.
+                why = &mut cancelled => why.ok(),
+                _ = out_tx.closed() => None,
+                () = follow_journal(&entry, subscription, cursor, changed) => None,
+            };
             entry.leave_pace(reader);
             drop(cancelled);
-            let mut attached = entry.attached.lock().unwrap_or_else(|e| e.into_inner());
-            // A reused channel id may already belong to a new subscription.
-            if attached
-                .get(&channel_id)
-                .is_some_and(oneshot::Sender::is_closed)
             {
-                attached.remove(&channel_id);
+                let mut attached = entry.attached.lock().unwrap_or_else(|e| e.into_inner());
+                // A reused channel id may already belong to a new subscription.
+                if attached
+                    .get(&channel_id)
+                    .is_some_and(oneshot::Sender::is_closed)
+                {
+                    attached.remove(&channel_id);
+                }
             }
+            // The daemon dropped the journal under it: say so, or its client waits forever.
+            if let Some(Ended(why)) = removed {
+                let exit = entry.exit_status().unwrap_or((None, None));
+                let end = StreamEnd {
+                    exit_code: exit.0,
+                    signal: exit.1,
+                    error: Some(why.to_owned()),
+                };
+                let frame = StreamFrame::end(channel_id.clone(), u64::MAX, end);
+                let _ = out_tx.send(ServerMessage::Stream(frame)).await;
+            }
+            drop(ended);
         });
         Ok(attached)
     }
@@ -3605,6 +3650,90 @@ mod tests {
 
     /// A stdin→stdout echo loop in shell builtins only (no `cat` on PATH is assumed).
     const ECHO_LOOP: &str = "while IFS= read -r line; do echo \"$line\"; done";
+
+    /// Wait until the session's leader has exited and its entry is a tombstone.
+    async fn until_finished(rt: &SessionRuntime, id: &SessionId) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while rt.registry.get_running(id).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session finishes");
+    }
+
+    /// A replay of a finished session's journal that its client reads slowly is still running
+    /// when the daemon drops that journal, by a close of the session or by evicting its tombstone
+    /// past the cap: the attachment ends with an `End` that says so, carrying the exit, rather
+    /// than leaving its client waiting on a channel that never ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_finished_sessions_journal_ends_its_replay_with_an_error() {
+        for evict in [false, true] {
+            let mut rt = runtime();
+            Arc::make_mut(&mut rt.config).io_chunk_bytes = 4 * 1024;
+            let opened = rt
+                .open(pipe_args(&["-c", "head -c 65536 /dev/zero"]))
+                .expect("open");
+            until_finished(&rt, &opened.session_id).await;
+            // One credit: the first frame goes, the rest waits for credits never granted.
+            let (tx, mut rx) = mpsc::channel(64);
+            rt.attach(
+                &opened.session_id,
+                ChannelId::new("replay"),
+                tx,
+                Some(0),
+                Some(Arc::new(OutputWindow::new(1))),
+            )
+            .await
+            .expect("attach");
+            let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the first frame")
+                .expect("frame");
+            assert!(matches!(
+                first,
+                ServerMessage::Stream(StreamFrame {
+                    payload: sealant_protocol::StreamPayload::Data { .. },
+                    ..
+                })
+            ));
+            if evict {
+                let later: Vec<_> = (0..MAX_FINISHED_SESSIONS)
+                    .map(|_| rt.open(pipe_args(&["-c", "true"])).expect("open"))
+                    .collect();
+                for session in &later {
+                    until_finished(&rt, &session.session_id).await;
+                }
+                assert!(
+                    rt.registry.get(&opened.session_id).is_none(),
+                    "the oldest tombstone is evicted"
+                );
+            } else {
+                rt.close(&opened.session_id)
+                    .expect("close the finished session");
+            }
+            let end = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match rx.recv().await {
+                        Some(ServerMessage::Stream(StreamFrame {
+                            payload: sealant_protocol::StreamPayload::End(end),
+                            ..
+                        })) => return end,
+                        Some(_) => {}
+                        None => panic!("evict {evict}: the attachment ended without an End"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("evict {evict}: no End"));
+            assert_eq!(end.exit_code, Some(0), "evict {evict}");
+            assert!(
+                end.error.as_deref().is_some_and(|e| e.contains("journal")),
+                "evict {evict}: {:?}",
+                end.error
+            );
+        }
+    }
 
     fn pipe_args(args: &[&str]) -> OpenSessionArgs {
         OpenSessionArgs {

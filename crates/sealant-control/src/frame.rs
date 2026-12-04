@@ -32,10 +32,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     max_frame_bytes: u32,
 ) -> Result<Option<Vec<u8>>, FrameError> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(FrameError::Io(e)),
+    let mut have = 0;
+    while have < len_buf.len() {
+        match reader.read(&mut len_buf[have..]).await {
+            // The stream ended at a frame boundary; one that ends inside a length is truncated.
+            Ok(0) if have == 0 => return Ok(None),
+            Ok(0) => return Err(FrameError::Io(std::io::ErrorKind::UnexpectedEof.into())),
+            Ok(n) => have += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(FrameError::Io(e)),
+        }
     }
     let len = u32::from_be_bytes(len_buf);
     if len > max_frame_bytes {
@@ -110,7 +116,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 .await
                 .map_err(FrameError::Io)?;
             if read == 0 {
-                return if self.buf.len() < 4 {
+                return if self.buf.is_empty() {
                     Ok(None)
                 } else {
                     Err(FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()))
@@ -220,6 +226,35 @@ mod tests {
         drop(a);
         let err = reader.read_frame().await.unwrap_err();
         assert!(matches!(err, FrameError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+
+    /// A stream that ends after one to three bytes of a length was cut off mid-frame, which a
+    /// peer must not mistake for a clean close.
+    #[tokio::test]
+    async fn a_truncated_length_is_an_error_not_a_clean_end() {
+        for kept in 1..4 {
+            let (mut a, b) = tokio::io::duplex(64);
+            a.write_all(&7u32.to_be_bytes()[..kept])
+                .await
+                .expect("part");
+            drop(a);
+            let err = FrameReader::new(b, 64).read_frame().await.unwrap_err();
+            assert!(
+                matches!(&err, FrameError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "FrameReader, {kept} bytes: {err:?}"
+            );
+
+            let (mut a, mut b) = tokio::io::duplex(64);
+            a.write_all(&7u32.to_be_bytes()[..kept])
+                .await
+                .expect("part");
+            drop(a);
+            let err = read_frame(&mut b, 64).await.unwrap_err();
+            assert!(
+                matches!(&err, FrameError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "read_frame, {kept} bytes: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]

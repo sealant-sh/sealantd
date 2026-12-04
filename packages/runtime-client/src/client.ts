@@ -165,6 +165,34 @@ export class RequestTimeoutError extends Error {
   }
 }
 
+/** `promise`, or `RequestTimeoutError` for `command` after `timeoutMs`, or the abort's reason. */
+function within<T>(
+  promise: Promise<T>,
+  command: string,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  if (timeoutMs === Infinity && signal === undefined) return promise;
+  return new Promise((resolve, reject) => {
+    const settle = (then: () => void) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      then();
+    };
+    const onAbort = () => settle(() => reject(signal?.reason));
+    const timer =
+      timeoutMs === Infinity
+        ? undefined
+        : setTimeout(() => settle(() => reject(new RequestTimeoutError(command, timeoutMs))), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => settle(() => resolve(value)),
+      (error: unknown) => settle(() => reject(error)),
+    );
+  });
+}
+
 function checkTimeout(timeoutMs: number, name: string): number {
   if (timeoutMs !== Infinity && !(Number.isSafeInteger(timeoutMs) && timeoutMs > 0)) {
     throw new RangeError(`${name} must be a positive integer or Infinity, got ${timeoutMs}`);
@@ -204,8 +232,9 @@ export interface OpenSessionOptions {
    * Pace a PTY session's output by its slowest attachment, for a session one reader owns, such
    * as an SSH terminal: sealantd stops reading the terminal while that attachment is a bounded
    * amount behind, so the command waits in its writes and the attachment never falls behind the
-   * journal. Output written before the first attach waits for it. Leave it off for a shared
-   * session, or one viewer holds up the rest. Refused for `PIPE`. Needs a daemon that names
+   * journal. Output written before the first attach waits for it. The session belongs to this
+   * connection: sealantd closes it when the connection ends. Leave it off for a shared session,
+   * or one viewer holds up the rest. Refused for `PIPE`. Needs a daemon that names
    * {@link SESSION_PACE_OUTPUT_CAPABILITY}; an older one ignores it.
    */
   paceOutput?: boolean;
@@ -361,6 +390,9 @@ export interface RequestOptions {
 /** The capability a daemon names when it honours `secretEnv` on exec and both session shapes. */
 export const SECRET_ENV_CAPABILITY = "process.secret-env.v1";
 
+/** Credits that lift a channel's output window for good: more than any output could use. */
+const UNLIMITED_CREDITS = 1n << 62n;
+
 /** The capability a daemon names when it takes `events.claimSpooled` and `events.ackSpooled`. */
 export const SPOOL_ACK_CAPABILITY = "events.spool-ack.v1";
 
@@ -450,6 +482,9 @@ export class SealantClient {
   #pendingBytes = 0;
   /** How each opener's channel is closed on sealantd, once it is closed or overflows here. */
   #closers: Map<string, CommandInit> = new Map();
+  /** Attached execs' channels opened with an output window. An exec has no close: one closed
+   * here lifts its window instead ({@link SealantClient.#liftWindow}). */
+  #windowedExecs: Set<string> = new Set();
   /**
    * Channels closed here before sealantd ended them (torn down, overflowed, or opened for a
    * request that had given up): frames still in flight for them are dropped until their `End`.
@@ -661,10 +696,10 @@ export class SealantClient {
     const name = String(sent.case);
     if (!secret) return this.#send(requestId, frame, name, timeoutMs, signal);
     // A daemon without the capability would drop `secretEnv` and start the process without it.
+    // Its capabilities are asked once per client, as for every other capability check.
     const started = Date.now();
-    return this.request({ case: "runtimeGetCapabilities", value: {} }, { timeoutMs, signal })
-      .then((response) => {
-        const { supports } = resultValue(okResult(response), "capabilities") as Capabilities;
+    return within(this.#knownCapabilities(), name, timeoutMs, signal)
+      .then(({ supports }) => {
         if (!supports.includes(SECRET_ENV_CAPABILITY)) {
           throw new Error(`the daemon does not support ${SECRET_ENV_CAPABILITY}: secretEnv not sent`);
         }
@@ -759,6 +794,7 @@ export class SealantClient {
     this.#channels.set(channelId, channel);
     this.#discarding.delete(channelId);
     if (close) this.#closers.set(channelId, close);
+    else if (outputWindowBytes !== undefined) this.#windowedExecs.add(channelId);
     // Flush any frames that raced ahead of the response carrying this channel id.
     const pending = this.#pendingFrames.get(channelId);
     if (pending) {
@@ -776,6 +812,7 @@ export class SealantClient {
     this.#closers.delete(channelId);
     this.#discard(channelId);
     this.#closeOnDaemon(channelId, close);
+    this.#liftWindow(channelId);
   }
 
   /** A channel finished. One closed here first (`destroy()`, an overflow, the end of iterating)
@@ -787,14 +824,34 @@ export class SealantClient {
     this.#channels.delete(channelId);
     const close = this.#closers.get(channelId);
     this.#closers.delete(channelId);
-    if (this.#closed || channel === undefined) return;
+    if (this.#closed || channel === undefined) {
+      this.#windowedExecs.delete(channelId);
+      return;
+    }
     if (channel.closeCause?.kind === "remote") {
       // Its End has come: nothing more does.
+      this.#windowedExecs.delete(channelId);
       if (close) this.request(close).catch(() => {});
       return;
     }
     this.#discard(channelId);
     this.#closeOnDaemon(channelId, close);
+    this.#liftWindow(channelId);
+  }
+
+  /**
+   * An attached exec's channel closed here before its `End`: nobody reads it, but sealantd waits
+   * for its credits for as long as the connection lives, the process and its exit report with
+   * it. Grant it all it could send, so the rest comes at once and is dropped, and the process
+   * finishes as if its channel had no window.
+   */
+  #liftWindow(channelId: string): void {
+    if (!this.#windowedExecs.delete(channelId) || this.#closed) return;
+    try {
+      this.#sendStream(channelId, { case: "windowUpdate", value: { credits: UNLIMITED_CREDITS } });
+    } catch {
+      // The connection is going, and the window with it.
+    }
   }
 
   /** Ask sealantd to close a channel nobody here reads. An exec-attach has no close: its `End`
@@ -861,13 +918,20 @@ export class SealantClient {
 
   /** Whether sealantd names `capability`, asked once per client. */
   async #supports(capability: string): Promise<boolean> {
-    this.#capabilities ??= this.getCapabilities();
     try {
-      return (await this.#capabilities).supports.includes(capability);
+      return (await this.#knownCapabilities()).supports.includes(capability);
     } catch {
-      this.#capabilities = undefined;
       return false;
     }
+  }
+
+  /** sealantd's capabilities, asked once per client; asked again after an ask that failed. */
+  #knownCapabilities(): Promise<Capabilities> {
+    const asked = (this.#capabilities ??= this.getCapabilities());
+    asked.catch(() => {
+      if (this.#capabilities === asked) this.#capabilities = undefined;
+    });
+    return asked;
   }
 
   /** The output window to open a channel with: `requested`, or the client's default, when the
@@ -1213,6 +1277,11 @@ export class SealantClient {
    * (paced by credits on one that names {@link EXEC_ATTACH_STDIN_WINDOW_CAPABILITY}: wait on
    * `drained()` when `write` returns `false`). Otherwise the channel takes no input and `write`
    * throws: use {@link SealantClient.writeStdin} with the process id.
+   *
+   * With an output window, sealantd holds what the process wrote until the channel's reader takes
+   * it, also after the process exits, however long the reader pauses. A channel closed here
+   * before its `End` (`destroy()`, an overflow, the end of iterating) lifts its window instead:
+   * sealantd sends the rest at once, the client drops it, and the process is no longer held back.
    */
   async execAttached(
     options: ExecOptions,
@@ -1641,6 +1710,7 @@ export class SealantClient {
     this.#pendingFrames.clear();
     this.#pendingBytes = 0;
     this.#closers.clear();
+    this.#windowedExecs.clear();
     this.#discarding.clear();
   }
 }

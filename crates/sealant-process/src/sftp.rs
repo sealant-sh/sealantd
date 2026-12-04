@@ -21,7 +21,7 @@ use sealant_protocol::{
 use sealant_runtime_core::OutputWindow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::identity::RunAs;
 use crate::spawn::spawn_tokio;
@@ -70,11 +70,23 @@ impl SftpEntry {
     }
 }
 
-/// Registry of live SFTP bridges, keyed by channel id. Connection-scoped teardown drops the inbound
-/// sinks; [`SftpRuntime::close`] aborts a single bridge (and `kill_on_drop` reaps the child).
+/// An open SFTP bridge.
+#[derive(Debug)]
+pub struct SftpBridge {
+    /// The inbound sink (gateway → child stdin) the caller registers in the connection's channel
+    /// registry.
+    pub inbound: mpsc::Sender<StreamPayload>,
+    /// Resolves (closed) once the bridge is over: its `sftp-server` exited and its `End` went
+    /// out, or a close ended it. It has left the runtime by then.
+    pub ended: oneshot::Receiver<()>,
+}
+
+/// Registry of live SFTP bridges, keyed by channel id. A bridge whose `sftp-server` exits leaves
+/// it by itself; connection-scoped teardown drops the inbound sinks; [`SftpRuntime::close`] aborts
+/// a single bridge (and `kill_on_drop` reaps the child).
 #[derive(Debug, Default)]
 pub struct SftpRuntime {
-    inner: Mutex<HashMap<ChannelId, SftpEntry>>,
+    inner: Arc<Mutex<HashMap<ChannelId, SftpEntry>>>,
 }
 
 impl SftpRuntime {
@@ -82,9 +94,7 @@ impl SftpRuntime {
     /// orphan reaper never steals their exit status from the waiter.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     /// Whether an `sftp-server` binary is available in this container.
@@ -97,9 +107,9 @@ impl SftpRuntime {
     /// the daemon's environment, or, with `as_user`, as that user with exactly the environment it
     /// names (the caller resolved and admitted the user, and made their private directories).
     ///
-    /// Returns the inbound sink (gateway → child stdin) the caller registers in the connection's
-    /// channel registry. With a `window` (`channel.output-window.v1`), the child's output waits
-    /// for the client's credits before each chunk.
+    /// Returns the bridge's inbound sink and the signal that it ended ([`SftpBridge`]). With a
+    /// `window` (`channel.output-window.v1`), the child's output waits for the client's credits
+    /// before each chunk.
     ///
     /// # Errors
     /// Returns [`ControlErrorCode::FeatureUnavailable`] if no `sftp-server` binary exists, or
@@ -111,7 +121,7 @@ impl SftpRuntime {
         as_user: Option<(&RunAs, &[(String, String)])>,
         out_tx: mpsc::Sender<ServerMessage>,
         window: Option<Arc<OutputWindow>>,
-    ) -> Result<mpsc::Sender<StreamPayload>, ControlError> {
+    ) -> Result<SftpBridge, ControlError> {
         let binary = resolve_sftp_server().ok_or_else(|| {
             ControlError::new(
                 ControlErrorCode::FeatureUnavailable,
@@ -131,7 +141,7 @@ impl SftpRuntime {
         as_user: Option<(&RunAs, &[(String, String)])>,
         out_tx: mpsc::Sender<ServerMessage>,
         window: Option<Arc<OutputWindow>>,
-    ) -> Result<mpsc::Sender<StreamPayload>, ControlError> {
+    ) -> Result<SftpBridge, ControlError> {
         let mut command = Command::new(binary);
         command.current_dir(cwd);
         command.stdin(Stdio::piped());
@@ -206,9 +216,13 @@ impl SftpRuntime {
         let stdout_pump = stdout_to_gateway.abort_handle();
 
         // Reap the child, then, once its last reply is sent, emit a final End{exit_code} on the
-        // channel.
+        // channel and leave the registry. The registry is held until the bridge is in it, so a
+        // child that exits at once cannot leave before it arrives.
         let waiter_channel = channel_id.clone();
         let waiter_out = out_tx;
+        let (ended_tx, ended) = oneshot::channel();
+        let entries = self.inner.clone();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = tokio::spawn(async move {
             let status = child.wait().await;
             // Reaped: hand the pid straight back to the orphan reaper.
@@ -219,7 +233,7 @@ impl SftpRuntime {
             let _ = stdout_to_gateway.await;
             let exit_code = status.ok().and_then(|s| s.code());
             let end = StreamFrame::end(
-                waiter_channel,
+                waiter_channel.clone(),
                 u64::MAX,
                 StreamEnd {
                     exit_code,
@@ -228,9 +242,16 @@ impl SftpRuntime {
                 },
             );
             let _ = waiter_out.send(ServerMessage::Stream(end)).await;
+            // Nothing more comes on the channel: forget the bridge (its tasks are done or end
+            // with the child's pipes).
+            let gone = entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&waiter_channel);
+            drop(gone);
+            drop(ended_tx);
         });
-
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        inner.insert(
             channel_id,
             SftpEntry {
                 stdout_to_gateway: stdout_pump,
@@ -238,7 +259,11 @@ impl SftpRuntime {
                 waiter,
             },
         );
-        Ok(inbound_tx)
+        drop(inner);
+        Ok(SftpBridge {
+            inbound: inbound_tx,
+            ended,
+        })
     }
 
     /// Close an SFTP bridge eagerly. Idempotent.
@@ -304,7 +329,8 @@ mod tests {
             let channel = ChannelId::new("chan_sftp");
             let inbound = rt
                 .open(channel.clone(), Path::new("/tmp"), None, out_tx, None)
-                .expect("sftp-server present: open should succeed");
+                .expect("sftp-server present: open should succeed")
+                .inbound;
             // Closing inbound (End) makes sftp-server exit; we should observe an End frame.
             inbound
                 .send(StreamPayload::End(StreamEnd::default()))
@@ -355,7 +381,8 @@ mod tests {
         let channel = ChannelId::new("chan_sftp_init");
         let inbound = rt
             .open(channel.clone(), Path::new("/tmp"), None, out_tx, None)
-            .expect("open sftp bridge");
+            .expect("open sftp bridge")
+            .inbound;
 
         // SSH_FXP_INIT: u32 length=5, u8 type=1 (INIT), u32 version=3.
         let mut init = Vec::new();
@@ -426,7 +453,7 @@ mod tests {
                 )))
                 .expect("fill the queue");
             let channel = ChannelId::new(format!("chan_sftp_last_{round}"));
-            let _inbound = rt
+            let bridge = rt
                 .open_binary(&server, channel.clone(), dir.path(), None, out_tx, None)
                 .expect("open the bridge");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -458,7 +485,13 @@ mod tests {
                 received, TRAILER,
                 "round {round}: the End overtook the reply"
             );
-            rt.close(&channel);
+            // Its exit took it out of the runtime, with no close.
+            tokio::time::timeout(std::time::Duration::from_secs(5), bridge.ended)
+                .await
+                .expect("the bridge ends")
+                .expect_err("ended drops, never sends");
+            assert!(rt.is_empty(), "round {round}: an exited bridge stayed");
+            drop(bridge.inbound);
         }
     }
 }

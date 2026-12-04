@@ -88,9 +88,9 @@ impl AttachSink {
         self
     }
 
-    /// Pace this channel with `window`: each chunk waits for some credit first. While the
-    /// process runs it waits as long as the client takes; once it has exited, only until the
-    /// post-exit drain ends, as a full queue does.
+    /// Pace this channel with `window`: each chunk waits for some credit first, for as long as
+    /// the client takes, before and after the process exits. The window closes with the channel,
+    /// its connection or the daemon, and a kill of the exited process stops the wait too.
     #[must_use]
     pub fn with_window(mut self, window: Option<Arc<OutputWindow>>) -> Self {
         self.window = window;
@@ -161,13 +161,9 @@ impl AttachSink {
         }
     }
 
-    /// Forward one raw chunk over the channel, awaiting the client's credits, when the channel
-    /// has them, then the send (backpressure). Returns `Err(())` once the gateway queue or the
-    /// channel's window is closed so the caller stops trying.
-    async fn forward(&self, data: &[u8]) -> Result<(), ()> {
-        if let Some(window) = &self.window {
-            window.spend(data.len()).await.map_err(|_| ())?;
-        }
+    /// Send one raw chunk over the channel (backpressure: the send waits for room in the
+    /// connection's queue). Returns `Err(())` once the queue is closed so the caller stops trying.
+    async fn send(&self, data: &[u8]) -> Result<(), ()> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let frame = StreamFrame::data(self.channel_id.clone(), seq, data);
         self.out_tx
@@ -469,6 +465,7 @@ impl ProcessRuntime {
         );
 
         let chunk_size = self.config.io_chunk_bytes;
+        let abandoned = entry.abandoned_watch();
         // Set once the process is reaped: from then on a pipe a process it left behind holds open
         // is read only while it keeps writing ([`capture_stream`]).
         let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
@@ -495,6 +492,7 @@ impl ProcessRuntime {
                     .map(|sink| sink.for_stream(StreamKind::Stdout)),
                 Drain {
                     exited: exited_rx.clone(),
+                    abandoned: abandoned.clone(),
                     quiet: drain,
                 },
             ))
@@ -516,6 +514,7 @@ impl ProcessRuntime {
                     .map(|sink| sink.for_stream(StreamKind::Stderr)),
                 Drain {
                     exited: exited_rx.clone(),
+                    abandoned: abandoned.clone(),
                     quiet: drain,
                 },
             ))
@@ -533,8 +532,10 @@ impl ProcessRuntime {
             let start = Instant::now();
             let outcome = run_to_exit(child, pgid, timeout, grace).await;
             // Reaped: hand the pid back to the orphan reaper before anything slower runs, so a
-            // reused pid can never be mistaken for a child of ours.
+            // reused pid can never be mistaken for a child of ours. Its state says so from now on,
+            // so nothing signals the pid again while its output drains.
             drop(spawned_pid);
+            waiter_entry.set_state(outcome.state);
             // Drain captured output before publishing the exit, so all io.chunks precede it. A
             // process the leader left running can hold the pipes open for as long as it lives, so
             // the capture tasks stop once the pipes go quiet ([`capture_stream`]) rather than
@@ -591,7 +592,6 @@ impl ProcessRuntime {
                 sink.finish();
             }
             let duration_micros = start.elapsed().as_micros() as u64;
-            waiter_entry.set_state(outcome.state);
             waiter_bus.publish(
                 &correlation,
                 CaptureMethod::Internal,
@@ -626,6 +626,15 @@ impl ProcessRuntime {
             .registry
             .get(process_id)
             .ok_or_else(|| ControlError::process_not_found(process_id.to_string()))?;
+        if !entry.is_live() {
+            // Reaped, its output still on its way to a client: its pid may already be another
+            // process's. A kill now means its client gives up on that output.
+            if matches!(signal, Signal::Kill) {
+                entry.abandon_output();
+                return Ok(());
+            }
+            return Err(ControlError::process_not_found(process_id.to_string()));
+        }
         signals::signal_group(entry.pgid, signals::to_nix(signal)).map_err(|e| {
             ControlError::new(
                 sealant_protocol::ControlErrorCode::PermissionDenied,
@@ -679,6 +688,12 @@ impl ProcessRuntime {
 
     /// Terminate all managed processes: graceful signal, then `SIGKILL` after the grace period.
     pub async fn terminate_all(&self, graceful: Signal, grace: Duration) {
+        // Output a reaped process left is not waited on past the shutdown.
+        for entry in self.registry.entries() {
+            if !entry.is_live() {
+                entry.abandon_output();
+            }
+        }
         let running = self.registry.running();
         if running.is_empty() {
             return;
@@ -792,6 +807,9 @@ async fn run_to_exit(
 struct Drain {
     /// True once the process is reaped.
     exited: tokio::sync::watch::Receiver<bool>,
+    /// True once nobody waits any longer for the client to take the rest
+    /// ([`ProcessEntry::abandon_output`]).
+    abandoned: tokio::sync::watch::Receiver<bool>,
     /// How long the pipe may go without a byte, after the exit, before the capture stops.
     quiet: Duration,
 }
@@ -802,24 +820,47 @@ const DRAIN_WINDOWS: u32 = 10;
 /// What became of one chunk sent to an attached channel.
 enum Forwarded {
     Sent,
-    /// The connection is gone.
+    /// The connection or the channel's window is gone, or the client gave up on the rest.
     Closed,
-    /// The process has exited and the client took nothing until the post-exit drain ended.
+    /// The process has exited and the connection took nothing until the post-exit drain ended.
     Stalled,
 }
 
-/// Send one chunk to the attached channel. While the process runs the send waits for the client
-/// for as long as it takes: that is what holds a fast writer back. Once the process has exited it
-/// waits only until the post-exit drain ends (`DRAIN_WINDOWS` quiet windows after the exit), so a
-/// client that stopped reading cannot hold up the exit's report and the process's removal.
+/// Send one chunk to the attached channel.
+///
+/// A channel with an output window first waits for its client's credits, for as long as the
+/// window is open, before and after the exit: that client is there and reads at its own pace,
+/// and what an exited process left is at most a pipe's worth. The window closes with the channel,
+/// its connection or the daemon, and a kill of the reaped process gives up at once.
+///
+/// Then the send: while the process runs it waits for room in the connection's queue for as long
+/// as it takes, which is what holds a fast writer back. Once the process has exited it waits only
+/// until the post-exit drain ends (`DRAIN_WINDOWS` quiet windows after the exit, not counting the
+/// waits for credits), so a connection that stopped reading cannot hold up the exit's report and
+/// the process's removal.
 async fn forward_attached(
     sink: &AttachSink,
     data: &[u8],
-    exited: &mut tokio::sync::watch::Receiver<bool>,
+    drain: &mut Drain,
     exited_at: &mut Option<tokio::time::Instant>,
-    quiet: Duration,
 ) -> Forwarded {
-    let send = sink.forward(data);
+    if let Some(window) = &sink.window {
+        let waited_from = tokio::time::Instant::now();
+        tokio::select! {
+            spent = window.spend(data.len()) => {
+                if spent.is_err() {
+                    return Forwarded::Closed;
+                }
+            }
+            () = sink.out_tx.closed() => return Forwarded::Closed,
+            Ok(_) = drain.abandoned.wait_for(|abandoned| *abandoned) => return Forwarded::Closed,
+        }
+        // The client's pace, not a stall: the post-exit drain does not count it.
+        if let Some(at) = exited_at {
+            *at += waited_from.elapsed();
+        }
+    }
+    let send = sink.send(data);
     tokio::pin!(send);
     let at = match *exited_at {
         Some(at) => at,
@@ -829,15 +870,18 @@ async fn forward_attached(
                     return if sent.is_ok() { Forwarded::Sent } else { Forwarded::Closed };
                 }
                 // A waiter gone without saying so counts as the exit, as in `capture_stream`.
-                _ = exited.wait_for(|exited| *exited) => {}
+                _ = drain.exited.wait_for(|exited| *exited) => {}
             }
             *exited_at.insert(tokio::time::Instant::now())
         }
     };
-    match tokio::time::timeout_at(at + quiet * DRAIN_WINDOWS, send).await {
-        Ok(Ok(())) => Forwarded::Sent,
-        Ok(Err(())) => Forwarded::Closed,
-        Err(_) => Forwarded::Stalled,
+    tokio::select! {
+        sent = tokio::time::timeout_at(at + drain.quiet * DRAIN_WINDOWS, send) => match sent {
+            Ok(Ok(())) => Forwarded::Sent,
+            Ok(Err(())) => Forwarded::Closed,
+            Err(_) => Forwarded::Stalled,
+        },
+        Ok(_) = drain.abandoned.wait_for(|abandoned| *abandoned) => Forwarded::Closed,
     }
 }
 
@@ -885,7 +929,7 @@ async fn capture_stream<R: AsyncRead + Unpin + Send + 'static>(
             redactor.stream(),
         )
     });
-    let Drain { mut exited, quiet } = drain;
+    let mut drain = drain;
     // Set when the process is reaped: what it wrote is already in the pipe and reads at once, so
     // from then on the pipe is read while it keeps producing bytes, for at most
     // `DRAIN_WINDOWS` quiet windows. A process it left in the background, which holds the pipe
@@ -893,14 +937,14 @@ async fn capture_stream<R: AsyncRead + Unpin + Send + 'static>(
     let mut exited_at: Option<tokio::time::Instant> = None;
     let mut last_byte = tokio::time::Instant::now();
     let captured = loop {
-        if exited_at.is_none() && *exited.borrow_and_update() {
+        if exited_at.is_none() && *drain.exited.borrow_and_update() {
             let now = tokio::time::Instant::now();
             exited_at = Some(now);
             last_byte = now;
         }
         let read = match exited_at {
             Some(at) => {
-                let deadline = (last_byte + quiet).min(at + quiet * DRAIN_WINDOWS);
+                let deadline = (last_byte + drain.quiet).min(at + drain.quiet * DRAIN_WINDOWS);
                 match tokio::time::timeout_at(deadline, reader.read(&mut buf)).await {
                     Ok(read) => read,
                     Err(_) => break Captured::CutOff,
@@ -909,7 +953,7 @@ async fn capture_stream<R: AsyncRead + Unpin + Send + 'static>(
             // `read` is cancel-safe: a read the exit interrupts consumed no byte.
             None => tokio::select! {
                 read = reader.read(&mut buf) => read,
-                changed = exited.changed() => {
+                changed = drain.exited.changed() => {
                     if changed.is_err() {
                         // The waiter is gone without saying so: treat it as the exit.
                         exited_at = Some(tokio::time::Instant::now());
@@ -932,7 +976,7 @@ async fn capture_stream<R: AsyncRead + Unpin + Send + 'static>(
         // capture mode. If the gateway queue is closed, or the client stopped taking output after
         // the exit, drop the sink and keep draining for telemetry.
         if let Some(sink) = &attach {
-            match forward_attached(sink, &buf[..n], &mut exited, &mut exited_at, quiet).await {
+            match forward_attached(sink, &buf[..n], &mut drain, &mut exited_at).await {
                 Forwarded::Sent => {}
                 Forwarded::Closed => attach = None,
                 Forwarded::Stalled => {
@@ -985,6 +1029,7 @@ mod tests {
     use sealant_protocol::EventPayload;
     use sealant_protocol::IoChunk;
     use sealant_runtime_core::new_runtime_id;
+    use std::collections::HashMap;
     use std::time::Duration;
     use tokio::sync::broadcast::Receiver;
 
@@ -1468,6 +1513,152 @@ mod tests {
                 );
             }
             other => panic!("expected the channel's End, got {other:?}"),
+        }
+    }
+
+    /// What an exec that writes `OUT` bytes of `o` to stdout and `ERR` of `e` to stderr, each
+    /// under a pipe's buffer so it exits at once, sends on its two windowed channels.
+    const OUT: usize = 48 * 1024;
+    const ERR: usize = 40 * 1024;
+    const OUT_AND_ERR: &str = "head -c 49152 /dev/zero | tr '\\0' o; \
+                               head -c 40960 /dev/zero | tr '\\0' e >&2";
+
+    /// Start that exec with its stdout and stderr on channels of their own, each paced by a
+    /// 16 KiB window, on a connection with room to spare. Returns its id and both windows. Read
+    /// in 4 KiB chunks (`io_chunk_bytes`), so the windows hold most of it back.
+    fn exec_windowed(
+        rt: &ProcessRuntime,
+        out_tx: mpsc::Sender<ServerMessage>,
+    ) -> (ExecAccepted, Arc<OutputWindow>, Arc<OutputWindow>) {
+        let (stdout, stderr) = (
+            Arc::new(OutputWindow::new(16 * 1024)),
+            Arc::new(OutputWindow::new(16 * 1024)),
+        );
+        let sink = AttachSink::new(ChannelId::new("out"), out_tx)
+            .with_window(Some(stdout.clone()))
+            .with_stderr(ChannelId::new("err"), Some(stderr.clone()));
+        let accepted = rt
+            .exec_tracked(
+                exec_args("/bin/sh", &["-c", OUT_AND_ERR]),
+                None,
+                None,
+                Some(sink),
+                || || {},
+            )
+            .expect("spawn");
+        (accepted, stdout, stderr)
+    }
+
+    /// Wait until the process is reaped: it is no longer live, though its output still waits.
+    async fn until_reaped(rt: &ProcessRuntime, id: &ProcessId) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rt.registry.get(id).is_some_and(|entry| entry.is_live()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the process exits");
+    }
+
+    /// A client of a windowed attached exec that stops reading near the end of its output and
+    /// comes back long after the process exited, past what the post-exit drain allows a full
+    /// connection queue, still gets all of stdout and stderr and the exit, with no error: the
+    /// wait for its credits is its pace, not a stall.
+    #[tokio::test]
+    async fn a_windowed_exec_keeps_its_tail_for_a_client_that_pauses_after_the_exit() {
+        let mut rt = runtime();
+        // The post-exit drain is 10 windows of 100 ms.
+        Arc::make_mut(&mut rt.config).exec_drain_ms = 100;
+        Arc::make_mut(&mut rt.config).io_chunk_bytes = 4 * 1024;
+        let (out_tx, mut out_rx) = mpsc::channel(256);
+        let (accepted, stdout, stderr) = exec_windowed(&rt, out_tx);
+        let _cleanup = KillGroup(accepted.pgid);
+        until_reaped(&rt, &accepted.process_id).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut ends = HashMap::new();
+        while ends.len() < 2 {
+            let message = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("the rest comes as the client reads")
+                .expect("frame");
+            let ServerMessage::Stream(frame) = message else {
+                continue;
+            };
+            let (bytes, window) = if frame.channel_id == ChannelId::new("out") {
+                (&mut out, &stdout)
+            } else {
+                (&mut err, &stderr)
+            };
+            match frame.payload {
+                sealant_protocol::StreamPayload::Data { data } => {
+                    bytes.extend_from_slice(data.as_slice());
+                    window.grant(data.as_slice().len() as u64);
+                }
+                sealant_protocol::StreamPayload::End(end) => {
+                    ends.insert(frame.channel_id, end);
+                }
+                sealant_protocol::StreamPayload::WindowUpdate { .. } => {}
+            }
+        }
+        assert_eq!(out.len(), OUT, "all of stdout");
+        assert!(out.iter().all(|b| *b == b'o'));
+        assert_eq!(err.len(), ERR, "all of stderr");
+        assert!(err.iter().all(|b| *b == b'e'));
+        let exit = &ends[&ChannelId::new("out")];
+        assert_eq!(exit.exit_code, Some(0));
+        assert_eq!(exit.error, None);
+        assert_eq!(ends[&ChannelId::new("err")].error, None);
+    }
+
+    /// A windowed exec whose client stopped reading after the exit waits for it no longer once
+    /// its channel goes (its window closes: the channel or the connection is gone) or the exec
+    /// is killed: the process leaves the registry at once, its slot free, and a kill never
+    /// signals the reaped pid.
+    #[tokio::test]
+    async fn a_windowed_exec_paused_after_the_exit_ends_when_its_channel_goes_or_it_is_killed() {
+        for kill in [false, true] {
+            let mut rt = runtime();
+            // Long enough that no drain ends it within the test.
+            Arc::make_mut(&mut rt.config).exec_drain_ms = 2_000;
+            Arc::make_mut(&mut rt.config).io_chunk_bytes = 4 * 1024;
+            let (out_tx, mut out_rx) = mpsc::channel(256);
+            let (accepted, stdout, stderr) = exec_windowed(&rt, out_tx);
+            let _cleanup = KillGroup(accepted.pgid);
+            until_reaped(&rt, &accepted.process_id).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                rt.registry.get(&accepted.process_id).is_some(),
+                "kill {kill}: its output still waits for the client"
+            );
+            if kill {
+                rt.kill(&accepted.process_id)
+                    .expect("a kill after the exit gives up on the output");
+            } else {
+                stdout.close();
+                stderr.close();
+            }
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !rt.registry.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("kill {kill}: the process leaves the registry"));
+            assert_eq!(rt.status.counts().0, 0, "kill {kill}: the slot is free");
+            let exit = loop {
+                match out_rx.recv().await {
+                    Some(ServerMessage::Stream(StreamFrame {
+                        channel_id,
+                        payload: sealant_protocol::StreamPayload::End(end),
+                        ..
+                    })) if channel_id == ChannelId::new("out") => break end,
+                    Some(_) => {}
+                    None => panic!("kill {kill}: no End"),
+                }
+            };
+            assert_eq!(exit.exit_code, Some(0), "kill {kill}");
         }
     }
 
