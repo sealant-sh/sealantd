@@ -17,9 +17,9 @@ use sealant_protocol::{
     Capabilities, ChannelId, Command, CommandResult, Confidence, ControlError, ControlRequest,
     ControlResponse, EventEnvelope, EventPayload, ExecutionId, Feature, FeatureMatrix,
     FeatureState, ForwardBindingRefusal, ForwardOpened, ForwardProtocol, HealthReport, NetworkMode,
-    ProcessAttached, ProcessId, ProcessList, ProcessState, RuntimeHeartbeat, RuntimeMetrics,
-    RuntimeState, RuntimeStateChanged, SCHEMA_VERSION, ServerMessage, SftpOpened, ShutdownAccepted,
-    Signal, SpooledEventsReplayed, StreamAttached,
+    ProcessAttached, ProcessId, ProcessList, ProcessState, ResponseOutcome, RuntimeHeartbeat,
+    RuntimeMetrics, RuntimeState, RuntimeStateChanged, SCHEMA_VERSION, ServerMessage, SftpOpened,
+    ShutdownAccepted, Signal, SpooledEventsReplayed, StreamAttached,
 };
 use sealant_pty::{SessionRegistry, SessionRuntime};
 use sealant_runtime_core::{Clock, IdGenerator, Redactor, RuntimeConfig, RuntimeStatus};
@@ -40,8 +40,10 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   frame, that the client has not granted back with a window update on the channel. Only the
 ///   channel's own pump waits for them; the connection's reader, its other channels and its
 ///   requests never do, and a session's PTY and journal never do, unless the session was opened
-///   with `paceOutput` (`session.pace-output.v1`). A channel opened without it is paced as
-///   before.
+///   with `paceOutput` (`session.pace-output.v1`). An attached exec's channel waits for its
+///   credits after the process exits too, for as long as the channel and its connection live; a
+///   `killProcess` of the exited exec gives up on the rest. A channel opened without it is paced
+///   as before.
 /// - `dotfiles.user`: the dotfiles applier runs as a given user into their home through
 ///   `dotfiles.apply`, which answers once the files are applied and runs `./install.sh` after
 ///   them as a managed process of that user.
@@ -92,8 +94,9 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   slowest attachment is a bounded amount behind (a quarter of a journal segment, at most
 ///   4 MiB), so the leader waits in its writes and no attachment falls past the journal. Before
 ///   the first attach the hold is at the journal's start; it lifts once every attachment has
-///   gone, the session is closed or its leader exits. A session opened without it never waits
-///   for its readers.
+///   gone, the session is closed or its leader exits. The session belongs to the connection that
+///   opened it and is closed when that connection ends. A session opened without it never waits
+///   for its readers and outlives every connection.
 /// - `sftp.user`: `openSftp` takes a `user` too: the `sftp-server` runs as them, admitted as for
 ///   `exec`.
 /// - `restore.owner_map`: a capture restore takes an owner map (`SEALANT_CAPTURE_OWNER_MAP`),
@@ -138,6 +141,10 @@ pub const FS_WATCH_WAITING: &str = "filesystem-watch-waiting";
 
 /// The degradation a daemon reports when its filesystem watch could not start.
 pub const FS_WATCH_FAILED: &str = "filesystem-watch-failed";
+
+/// The prefix of the closer key under which a connection holds a paced session it opened,
+/// followed by the session's id: the session closes with the connection.
+const OWNED_SESSION: &str = "owned-session:";
 
 /// The closer key under which a connection holds an `events.claimSpooled` claim. Channel ids
 /// the daemon mints never take it.
@@ -2314,14 +2321,16 @@ impl Runtime {
                     "sealantd.session.stream_output",
                     sealantd.replay = args.from_sequence.is_some(),
                 );
+                let (ended_tx, ended) = tokio::sync::oneshot::channel::<()>();
                 match self
                     .sessions
-                    .attach(
+                    .attach_tracked(
                         &args.session_id,
                         channel_id.clone(),
                         conn.out_tx.clone(),
                         args.from_sequence,
                         window,
+                        Some(ended_tx),
                     )
                     .instrument(subscribe)
                     .await
@@ -2338,6 +2347,14 @@ impl Runtime {
                             Box::new(move || sessions.detach(&detach_channel)),
                         )
                         .await;
+                        // Once the attachment is over (its `End` sent at the session's exit),
+                        // nothing more comes on the channel: forget its closer and window then.
+                        // Spawned after they are registered, so this never runs before them.
+                        let (owner, ended_channel) = (conn.clone(), channel_id.clone());
+                        tokio::spawn(async move {
+                            let _ = ended.await;
+                            owner.deregister_channel(&ended_channel).await;
+                        });
                         ControlResponse::ok_with(
                             rid,
                             CommandResult::StreamAttached(StreamAttached {
@@ -2480,8 +2497,9 @@ impl Runtime {
                     conn.out_tx.clone(),
                     window,
                 ) {
-                    Ok(inbound) => {
-                        conn.register_channel(channel_id.clone(), inbound).await;
+                    Ok(bridge) => {
+                        conn.register_channel(channel_id.clone(), bridge.inbound)
+                            .await;
                         // Eager closer: on connection drop, abort all bridge tasks and reap the
                         // SftpRuntime map entry (kill_on_drop reaps the child). Without this an
                         // sftp-server that produces no output leaves its stdout→gateway pump blocked
@@ -2493,6 +2511,15 @@ impl Runtime {
                             Box::new(move || sftp.close(&close_channel)),
                         )
                         .await;
+                        // An `sftp-server` that exits leaves the runtime by itself once its `End`
+                        // is sent: forget its sink, closer and window then. Spawned after they
+                        // are registered, so this never runs before them.
+                        let (owner, ended_channel) = (conn.clone(), channel_id.clone());
+                        let ended = bridge.ended;
+                        tokio::spawn(async move {
+                            let _ = ended.await;
+                            owner.deregister_channel(&ended_channel).await;
+                        });
                         ControlResponse::ok_with(
                             rid,
                             CommandResult::SftpOpened(SftpOpened { channel_id }),
@@ -2533,6 +2560,59 @@ impl Runtime {
 }
 
 impl Runtime {
+    /// `openSession` with `pace_output` (ssh-gateway's terminals): the session belongs to the
+    /// connection that opened it and closes with it, as an attached exec's process does, so a
+    /// gateway that crashes or drops its connection leaves no shell behind. A session opened
+    /// without pacing (a Mend pipe, a shared web terminal) outlives every connection.
+    async fn open_owned_session(
+        &self,
+        request: ControlRequest,
+        conn: &ConnHandle,
+    ) -> ControlResponse {
+        let response = self.dispatch(request).await;
+        let ResponseOutcome::Ok {
+            result: Some(CommandResult::SessionOpened(opened)),
+        } = &response.outcome
+        else {
+            return response;
+        };
+        let session_id = opened.session_id.clone();
+        let key = ChannelId::new(format!("{OWNED_SESSION}{session_id}"));
+        let sessions = self.sessions.clone();
+        let owned = session_id.clone();
+        conn.register_closer(
+            key.clone(),
+            Box::new(move || {
+                // One that exited already keeps its tombstone for whoever reads it.
+                if sessions.registry.get_running(&owned).is_some() {
+                    let _ = sessions.close(&owned);
+                }
+            }),
+        )
+        .await;
+        // The connection's closers may have run before this one was registered.
+        if conn.closed.is_cancelled()
+            && let Some(close) = conn.take_closer(&key).await
+        {
+            close();
+        }
+        // A session that exits needs its closer no more: forget it, so a long-lived connection
+        // does not gather them.
+        let exited = self
+            .sessions
+            .registry
+            .get_running(&session_id)
+            .map(|entry| entry.exit_watch());
+        let owner = conn.clone();
+        tokio::spawn(async move {
+            if let Some(mut exited) = exited {
+                let _ = exited.wait_for(|exited| *exited).await;
+            }
+            let _ = owner.take_closer(&key).await;
+        });
+        response
+    }
+
     /// The user an `sftp-server` runs as and its whole environment, as an exec as that user gets
     /// it: the daemon's child environment less what a person never inherits, the image's person
     /// environment, then the user's identity. Refused (`invalid-argument`) for a user the
@@ -2607,6 +2687,9 @@ impl ControlService for Runtime {
             | Command::EventsAckLive { .. }
             | Command::EventsMute => self.dispatch_streaming(request, conn).await,
             Command::Exec(args) if args.attach => self.dispatch_streaming(request, conn).await,
+            Command::OpenSession(args) if args.pace_output => {
+                self.open_owned_session(request, conn).await
+            }
             _ => self.dispatch(request).await,
         }
     }
@@ -2626,7 +2709,8 @@ impl ControlService for Runtime {
 mod tests {
     use super::*;
     use sealant_protocol::{
-        ExecArgs, OpenSessionArgs, RequestId, ResponseOutcome, SessionId, SessionMode,
+        AttachSessionArgs, ExecArgs, OpenSessionArgs, RequestId, ResponseOutcome, SessionId,
+        SessionMode,
     };
     use sealant_runtime_core::new_runtime_id;
     use tokio::sync::broadcast::Receiver;
@@ -2984,6 +3068,155 @@ mod tests {
             feeders.iter().all(|feeder| feeder.upgrade().is_none()),
             "every stdin feeder's sink is dropped"
         );
+        assert!(!conn.closed.is_cancelled(), "the connection is still open");
+    }
+
+    /// A runtime in a fresh temporary workspace, ready for requests.
+    fn ready_runtime(tmp: &tempfile::TempDir) -> Arc<Runtime> {
+        let mut config = RuntimeConfig::new(new_runtime_id());
+        config.workspace_root = tmp.path().to_path_buf();
+        config.default_shell = "/bin/sh".to_owned();
+        let runtime = Runtime::new(config, Arc::new(ShutdownSignal::new(2_000)));
+        runtime.mark_healthy();
+        runtime
+    }
+
+    /// Open a session running `script` on `conn`, paced or not, and return its id.
+    async fn open_session_on(
+        runtime: &Runtime,
+        conn: &ConnHandle,
+        script: &str,
+        pace_output: bool,
+    ) -> SessionId {
+        let open = Command::OpenSession(OpenSessionArgs {
+            pace_output,
+            user: None,
+            execution_id: None,
+            shell: Some("/bin/sh".to_owned()),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            cwd: None,
+            env: vec![],
+            secret_env: vec![],
+            cols: 80,
+            rows: 24,
+            term: None,
+            mode: SessionMode::Pty,
+        });
+        let request = ControlRequest::new(RequestId::new("open"), open);
+        match runtime.handle_on_connection(request, conn).await.outcome {
+            ResponseOutcome::Ok {
+                result: Some(CommandResult::SessionOpened(opened)),
+            } => opened.session_id,
+            other => panic!("open session: {other:?}"),
+        }
+    }
+
+    /// What a connection's end does to what it opened: its closers run.
+    async fn drop_connection(conn: &ConnHandle) {
+        conn.closed.cancel();
+        conn.close_output_windows();
+        let closers: Vec<_> = conn.closers.lock().await.drain().map(|(_, c)| c).collect();
+        for closer in closers {
+            closer();
+        }
+        conn.channels.lock().await.clear();
+    }
+
+    /// A paced session (ssh-gateway's terminal) belongs to the connection that opened it: when
+    /// that connection goes, as when the gateway crashes, its shell is closed. An unpaced one (a
+    /// Mend pipe, a shared web terminal) outlives every connection. A paced session that exits by
+    /// itself leaves no closer behind on a connection that stays open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paced_session_closes_with_its_connection_and_an_unpaced_one_outlives_it() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runtime = ready_runtime(&tmp);
+
+        let (paced_conn, _) = test_conn();
+        let paced = open_session_on(&runtime, &paced_conn, "sleep 30", true).await;
+        let (unpaced_conn, _) = test_conn();
+        let unpaced = open_session_on(&runtime, &unpaced_conn, "sleep 30", false).await;
+        drop_connection(&paced_conn).await;
+        drop_connection(&unpaced_conn).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.sessions.registry.get_running(&paced).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the paced session closes with its connection");
+        // As long again as a close takes: the unpaced one got none.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            runtime.sessions.registry.get_running(&unpaced).is_some(),
+            "the unpaced session outlives its connection"
+        );
+        runtime.sessions.close(&unpaced).expect("close");
+
+        let (conn, _) = test_conn();
+        let exits = open_session_on(&runtime, &conn, "exit 0", true).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.sessions.registry.get_running(&exits).is_some()
+                || !conn.closers.lock().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an exited paced session leaves no closer behind");
+        assert!(
+            runtime.sessions.registry.get(&exits).is_some(),
+            "its tombstone stays for whoever reads it"
+        );
+    }
+
+    /// An attachment that ends by itself, with its session's exit, leaves nothing behind on its
+    /// connection: no closer and no output window, with no `detachSession` from the client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attachment_that_ends_with_its_session_leaves_nothing_on_its_connection() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runtime = ready_runtime(&tmp);
+        let (conn, frames) = test_conn();
+        let session = open_session_on(&runtime, &conn, "sleep 0.3; echo done", false).await;
+        let attach = Command::AttachSession(AttachSessionArgs {
+            session_id: session,
+            mode: sealant_protocol::AttachMode::Interactive,
+            from_sequence: Some(0),
+            output_window_bytes: Some(64 * 1024),
+        });
+        let request = ControlRequest::new(RequestId::new("attach"), attach);
+        let channel = match runtime.handle_on_connection(request, &conn).await.outcome {
+            ResponseOutcome::Ok {
+                result: Some(CommandResult::StreamAttached(attached)),
+            } => attached.channel_id,
+            other => panic!("attach: {other:?}"),
+        };
+        assert_eq!(
+            conn.closers.lock().await.len(),
+            1,
+            "a live attachment has its closer"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ended = frames
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|f| {
+                        f.channel_id == channel
+                            && matches!(f.payload, sealant_protocol::StreamPayload::End(_))
+                    });
+                let left = (
+                    conn.closers.lock().await.len(),
+                    conn.windows.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                );
+                if ended && left == (0, 0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ended attachment leaves no closer or window");
         assert!(!conn.closed.is_cancelled(), "the connection is still open");
     }
 }

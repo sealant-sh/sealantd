@@ -53,6 +53,9 @@ pub struct ProcessEntry {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     /// True once the process is finished: reaped, its output drained, its exit published.
     finished: tokio::sync::watch::Sender<bool>,
+    /// True once nobody waits any longer for a client to take what the reaped process wrote:
+    /// the exec was killed after its exit, or the runtime is shutting down.
+    abandoned: tokio::sync::watch::Sender<bool>,
 }
 
 impl ProcessEntry {
@@ -77,7 +80,20 @@ impl ProcessEntry {
             state: AtomicU8::new(state_to_u8(ProcessState::Starting)),
             stdin: tokio::sync::Mutex::new(stdin),
             finished: tokio::sync::watch::channel(false).0,
+            abandoned: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// Whether the output the reaped process left is no longer waited on.
+    #[must_use]
+    pub fn abandoned_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.abandoned.subscribe()
+    }
+
+    /// Stop waiting for a client to take what the reaped process left: what it has not taken
+    /// yet is not sent.
+    pub fn abandon_output(&self) {
+        self.abandoned.send_replace(true);
     }
 
     /// Whether the process is finished: true once it is reaped, its output drained and its exit
@@ -205,6 +221,12 @@ impl ProcessRegistry {
             .filter(|e| execution.is_none_or(|x| e.execution_id.as_ref() == Some(x)))
             .map(|e| e.summary())
             .collect()
+    }
+
+    /// Every entry, live or reaped and still draining its output.
+    #[must_use]
+    pub fn entries(&self) -> Vec<std::sync::Arc<ProcessEntry>> {
+        self.lock().values().cloned().collect()
     }
 
     /// All entries that are still live.

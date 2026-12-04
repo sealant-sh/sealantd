@@ -408,7 +408,9 @@ message OpenSessionArgs {
   // terminal while the slowest attachment is a bounded amount behind, so the leader waits in its
   // writes instead of the journal passing that attachment. Before the first attach the hold is
   // at the journal's start; it lifts once every attachment has gone, the session is closed or
-  // its leader exits. Refused for a pipe session. A daemon without the capability ignores it.
+  // its leader exits. The session belongs to the connection that opened it: it is closed when
+  // that connection ends, as an SSH terminal's shell is when its gateway goes. Refused for a pipe
+  // session. A daemon without the capability ignores it.
   bool pace_output = 12;
 }
 
