@@ -22,7 +22,8 @@ pub use server::{
     serve_stdio, serve_unix,
 };
 pub use service::{
-    BroadcastEvents, ChannelRegistry, ConnHandle, ControlService, EventSubscription,
+    AnswerGate, AnswerSlot, Answering, BroadcastEvents, ChannelRegistry, ConnHandle,
+    ControlService, EventSubscription,
 };
 #[cfg(target_os = "linux")]
 pub use vsock::serve_vsock;

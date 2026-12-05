@@ -70,6 +70,7 @@ async fn run(workspace: &std::path::Path) {
         live_events: Arc::new(tokio::sync::Mutex::new(())),
         windows: Arc::new(Mutex::new(HashMap::new())),
         events_stopped: Arc::new(AtomicBool::new(false)),
+        answer: sealant_control::AnswerSlot::default(),
     };
 
     for i in 0..BRIDGES {

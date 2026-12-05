@@ -9,7 +9,7 @@ use sealant_protocol::{
     Sequence, ServerMessage, StreamPayload,
 };
 use sealant_runtime_core::OutputWindow;
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 /// The per-connection registry of open byte conduits.
@@ -43,6 +43,56 @@ pub type CloserRegistry = Arc<Mutex<std::collections::HashMap<ChannelId, Channel
 pub type WindowRegistry =
     Arc<std::sync::Mutex<std::collections::HashMap<ChannelId, Arc<OutputWindow>>>>;
 
+/// The gates handed out while one request runs, each opened once its answer is queued.
+type Gates = std::sync::Mutex<Vec<oneshot::Sender<()>>>;
+
+/// Where the request a [`ConnHandle`] answers stands, for the channels it opens
+/// ([`ConnHandle::after_answer`]). The default answers no request: its gates open at once.
+///
+/// It holds the answer's gates only weakly. The task answering the request owns them
+/// ([`Answering`]), so a copy of the handle kept past the request (a task that waits for a
+/// channel's end) never keeps a gate from closing.
+#[derive(Clone, Debug, Default)]
+pub struct AnswerSlot(Option<std::sync::Weak<Gates>>);
+
+/// Held by the task answering one request: it opens the request's gates once the answer is on
+/// the connection's outbound queue. Dropped without [`Answering::open`] (the answer could not be
+/// queued, or the task was dropped), it closes them.
+#[derive(Debug)]
+pub struct Answering(Arc<Gates>);
+
+impl Answering {
+    /// The answer is queued: every channel the request opened may send now.
+    pub fn open(self) {
+        let gates = std::mem::take(&mut *lock_gates(&self.0));
+        for gate in gates {
+            let _ = gate.send(());
+        }
+    }
+}
+
+fn lock_gates(gates: &Gates) -> std::sync::MutexGuard<'_, Vec<oneshot::Sender<()>>> {
+    gates
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Opens once the answer to the request that opened a channel is queued, so nothing of the
+/// channel goes out ahead of the answer that names it ([`ConnHandle::after_answer`]).
+#[derive(Debug)]
+pub struct AnswerGate(Option<oneshot::Receiver<()>>);
+
+impl AnswerGate {
+    /// Whether the answer was queued: `false` once it never will be (the client is gone), and
+    /// the channel then has nobody to send to.
+    pub async fn opened(self) -> bool {
+        match self.0 {
+            None => true,
+            Some(answered) => answered.await.is_ok(),
+        }
+    }
+}
+
 /// A per-connection handle the service uses to open and drive reliable byte channels.
 ///
 /// `out_tx` is the *same* backpressured outbound queue used for responses and events
@@ -72,6 +122,8 @@ pub struct ConnHandle {
     pub windows: WindowRegistry,
     /// Set once the connection is sent no more events ([`ConnHandle::stop_events`]).
     pub events_stopped: Arc<AtomicBool>,
+    /// The request this handle answers, when it answers one ([`ConnHandle::answering`]).
+    pub answer: AnswerSlot,
 }
 
 impl std::fmt::Debug for ConnHandle {
@@ -81,6 +133,36 @@ impl std::fmt::Debug for ConnHandle {
 }
 
 impl ConnHandle {
+    /// The handle one request is answered with, and what the task answering it opens once its
+    /// answer is queued on `out_tx`. Every request a transport answers goes through this, so the
+    /// channels it opens can wait for their answer ([`ConnHandle::after_answer`]).
+    #[must_use]
+    pub fn answering(&self) -> (Self, Answering) {
+        let gates = Arc::new(Gates::default());
+        let conn = Self {
+            answer: AnswerSlot(Some(Arc::downgrade(&gates))),
+            ..self.clone()
+        };
+        (conn, Answering(gates))
+    }
+
+    /// A gate for a channel this request opens, to hold its pump before its first frame: the
+    /// answer naming the channel is queued behind whatever the pump has queued already, and a
+    /// client may refuse a channel's frames that come first (a dedicated forward does, past its
+    /// mark). Open at once on a handle that answers no request.
+    #[must_use]
+    pub fn after_answer(&self) -> AnswerGate {
+        let Some(slot) = &self.answer.0 else {
+            return AnswerGate(None);
+        };
+        let (gate, answered) = oneshot::channel();
+        // A request already over drops the gate here, so it reads as never answered.
+        if let Some(gates) = slot.upgrade() {
+            lock_gates(&gates).push(gate);
+        }
+        AnswerGate(Some(answered))
+    }
+
     /// Send this connection no more events: it carries a dedicated forward, or it muted them,
     /// and nothing on it reads them.
     pub fn stop_events(&self) {

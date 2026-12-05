@@ -24,7 +24,8 @@ use tracing::Instrument as _;
 
 use crate::frame::{FrameError, FrameReader, write_frame};
 use crate::service::{
-    ChannelRegistry, CloserRegistry, ConnHandle, ControlService, EventSubscription as _,
+    AnswerSlot, Answering, ChannelRegistry, CloserRegistry, ConnHandle, ControlService,
+    EventSubscription as _,
 };
 
 /// Per-connection outbound queue capacity (responses + forwarded events).
@@ -184,6 +185,22 @@ async fn handle_traced<S: ControlService>(
     response
 }
 
+/// Queue the answer to the request `answering` belongs to, then let the channels it opened send
+/// ([`ConnHandle::after_answer`]): the queue is first in, first out, so none of their frames goes
+/// out ahead of the answer that names them. Returns whether the answer was queued; when it was
+/// not, the connection is gone and dropping `answering` stops those channels.
+async fn send_answer(
+    out_tx: &mpsc::Sender<ServerMessage>,
+    response: ControlResponse,
+    answering: Answering,
+) -> bool {
+    let queued = out_tx.send(ServerMessage::Response(response)).await.is_ok();
+    if queued {
+        answering.open();
+    }
+    queued
+}
+
 /// Where the reader runs a request.
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
@@ -274,10 +291,10 @@ impl<S: ControlService> Beside<S> {
             return Err(request.request_id);
         };
         let Some(key) = lane else {
-            let (service, conn) = (self.service.clone(), self.conn.clone());
+            let (service, (conn, answering)) = (self.service.clone(), self.conn.answering());
             self.tasks.spawn(async move {
                 let response = handle_traced(service.as_ref(), request, &conn).await;
-                let _ = conn.out_tx.send(ServerMessage::Response(response)).await;
+                send_answer(&conn.out_tx, response, answering).await;
                 drop(permit);
             });
             return Ok(());
@@ -302,7 +319,8 @@ impl<S: ControlService> Beside<S> {
             let ends_with_connection = key.ends_with_connection();
             self.tasks.spawn(async move {
                 while let Some((request, permit)) = queued.recv().await {
-                    let handled = handle_traced(service.as_ref(), request, &conn);
+                    let (answer_conn, answering) = conn.answering();
+                    let handled = handle_traced(service.as_ref(), request, &answer_conn);
                     let response = if ends_with_connection {
                         tokio::select! {
                             biased;
@@ -312,7 +330,7 @@ impl<S: ControlService> Beside<S> {
                     } else {
                         handled.await
                     };
-                    let _ = conn.out_tx.send(ServerMessage::Response(response)).await;
+                    send_answer(&conn.out_tx, response, answering).await;
                     left.fetch_sub(1, Ordering::AcqRel);
                     drop(permit);
                 }
@@ -453,6 +471,7 @@ pub async fn handle_connection<S, R, W>(
         live_events: Arc::new(Mutex::new(())),
         windows: Arc::new(std::sync::Mutex::new(HashMap::new())),
         events_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        answer: AnswerSlot::default(),
     };
 
     // Writer task: the single owner of the write half; drains responses and forwarded events.
@@ -547,9 +566,11 @@ pub async fn handle_connection<S, R, W>(
                             Inbound::Request(request) => {
                                 let lane = match route(&request.command) {
                                     Route::Inline => {
+                                        let (answer_conn, answering) = conn.answering();
                                         let response =
-                                            handle_traced(service.as_ref(), request, &conn).await;
-                                        if out_tx.send(ServerMessage::Response(response)).await.is_err() {
+                                            handle_traced(service.as_ref(), request, &answer_conn)
+                                                .await;
+                                        if !send_answer(&out_tx, response, answering).await {
                                             break;
                                         }
                                         continue;
@@ -1460,6 +1481,57 @@ mod tests {
             other => panic!("expected the refusal, got {other:?}"),
         }
         drop(client);
+        let _ = conn.await;
+    }
+
+    /// Hands the test the gate of each `events.replaySpooled` it answers (a request run beside
+    /// the reader, as a forward's open is), and answers only once the connection's writer is gone:
+    /// it first queues a frame larger than the client's pipe, which the client never reads.
+    struct UnansweredService {
+        events: broadcast::Sender<EventEnvelope>,
+        gates: mpsc::UnboundedSender<crate::service::AnswerGate>,
+    }
+
+    impl ControlService for UnansweredService {
+        async fn handle_on_connection(
+            &self,
+            request: ControlRequest,
+            conn: &ConnHandle,
+        ) -> ControlResponse {
+            let _ = self.gates.send(conn.after_answer());
+            let stuck = StreamFrame::data(ChannelId::new("chan_big"), 0, vec![0u8; 32 * 1024]);
+            let _ = conn.out_tx.send(ServerMessage::Stream(stuck)).await;
+            conn.out_tx.closed().await;
+            ControlResponse::accepted(request.request_id)
+        }
+        type Events = BroadcastEvents;
+        fn subscribe_events(&self) -> BroadcastEvents {
+            self.events.subscribe().into()
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            64 * 1024
+        }
+    }
+
+    /// A channel's gate opens only once its request's answer is queued: when the client leaves
+    /// before it can be, the gate closes, and the channel is told nobody will read it.
+    #[tokio::test]
+    async fn a_gate_closes_when_its_answer_can_never_be_queued() {
+        let (events, _) = broadcast::channel(16);
+        let (gates, mut handed) = mpsc::unbounded_channel();
+        let service = Arc::new(UnansweredService { events, gates });
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let conn = tokio::spawn(handle_connection(service, server_read, server_write, sd_rx));
+
+        request(&mut client, "replay", Command::EventsReplaySpooled).await;
+        let gate = handed.recv().await.expect("the request takes a gate");
+        drop(client);
+        let opened = tokio::time::timeout(Duration::from_secs(5), gate.opened())
+            .await
+            .expect("the gate settles once the request is over");
+        assert!(!opened, "no answer was queued, so the gate must not open");
         let _ = conn.await;
     }
 }

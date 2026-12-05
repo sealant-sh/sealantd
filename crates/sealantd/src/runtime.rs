@@ -2415,6 +2415,9 @@ impl Runtime {
                     },
                 };
                 let window = conn.open_output_window(&channel_id, args.output_window_bytes);
+                // The forward reads its target only once `ForwardOpened` is queued: a target that
+                // talks first would otherwise put its bytes ahead of the answer, and a dedicated
+                // forward's client refuses more than its mark of those.
                 let open = self.forwards.open(
                     channel_id.clone(),
                     &args.host,
@@ -2423,6 +2426,7 @@ impl Runtime {
                     owner,
                     conn.out_tx.clone(),
                     window,
+                    conn.after_answer().opened(),
                 );
                 // A closed connection drops the open where it waits (the dial or the binding
                 // check), which closes its socket; nothing has started yet that a closer would
@@ -2958,6 +2962,7 @@ mod tests {
             live_events: Arc::new(tokio::sync::Mutex::new(())),
             windows: Arc::new(Mutex::new(HashMap::new())),
             events_stopped: Arc::new(AtomicBool::new(false)),
+            answer: sealant_control::AnswerSlot::default(),
         };
         (conn, frames)
     }
