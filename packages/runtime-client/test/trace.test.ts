@@ -76,7 +76,7 @@ test("a client without a hook sends no trace", async () => {
   }
 });
 
-test("the hook's context goes on each request, and an explicit one wins", async () => {
+test("the hook's context goes on each request, and an explicit one or null wins", async () => {
   const daemon = new FakeDaemon();
   let current: string | { traceparent: string; tracestate?: string } | undefined = {
     traceparent: PARENT,
@@ -88,12 +88,16 @@ test("the hook's context goes on each request, and an explicit one wins", async 
     current = undefined;
     await client.health();
     await client.request({ case: "runtimeHealth", value: {} }, { trace: OTHER });
-    const [first, second, third] = daemon.requests;
+    current = PARENT;
+    // `null` sends none, whatever the hook says.
+    await client.health({ trace: null });
+    const [first, second, third, fourth] = daemon.requests;
     assert.equal(first?.trace?.traceparent, PARENT);
     assert.equal(first?.trace?.tracestate, "congo=t61rcWkgMzE");
     assert.equal(second?.trace, undefined);
     assert.equal(third?.trace?.traceparent, OTHER);
     assert.equal(third?.trace?.tracestate, "");
+    assert.equal(fourth?.trace, undefined);
   } finally {
     client.close();
   }

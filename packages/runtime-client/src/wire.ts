@@ -47,11 +47,11 @@ const TRACEPARENT = /^[0-9a-f]{2}-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0
 const MAX_TRACESTATE = 512;
 
 /**
- * The trace context to put on the wire, or undefined when `input` is not a valid one. A bad trace
+ * The trace context to put on the wire, or undefined when `input` is none or not a valid one. A bad trace
  * is dropped, never thrown: tracing must not fail a request.
  */
-export function wireTrace(input: TraceInput | undefined): WireTrace | undefined {
-  if (input === undefined) return undefined;
+export function wireTrace(input: TraceInput | null | undefined): WireTrace | undefined {
+  if (input === undefined || input === null) return undefined;
   const { traceparent, tracestate } =
     typeof input === "string" ? { traceparent: input, tracestate: undefined } : input;
   if (typeof traceparent !== "string" || !TRACEPARENT.test(traceparent)) return undefined;
