@@ -312,10 +312,11 @@ export interface ClientOptions {
    * The caller's current trace context, read once as each request starts, so the daemon's span for
    * it joins the caller's trace. Called synchronously from inside the method that sends the
    * request, so a hook that reads ambient state (an Effect fiber's span, an OpenTelemetry context)
-   * sees the caller's. Return undefined outside a trace. A throw or a malformed value only leaves
-   * the request untraced. `@sealant/runtime-client/effect` has one for Effect callers.
+   * sees the caller's. Return undefined outside a trace, or `null` where the caller turned
+   * propagation off. A throw or a malformed value only leaves the request untraced.
+   * `@sealant/runtime-client/effect` has one for Effect callers.
    */
-  traceContext?: () => TraceInput | undefined;
+  traceContext?: () => TraceInput | null | undefined;
   /**
    * The most events {@link SealantClient.events} holds unread (default
    * {@link DEFAULT_MAX_QUEUED_EVENTS}). The client reads the connection whether or not anyone
@@ -382,8 +383,11 @@ export interface ClientOptions {
  * Aborting a channel opener's signal before its answer comes closes the channel it opened.
  */
 export interface RequestOptions {
-  /** This request's trace context, in place of the client's {@link ClientOptions.traceContext}. */
-  trace?: TraceInput;
+  /**
+   * This request's trace context, in place of the client's {@link ClientOptions.traceContext}.
+   * `null` sends none, whatever that hook returns; omitted (or `undefined`) asks the hook.
+   */
+  trace?: TraceInput | null;
   /** This request's timeout, in place of the client's {@link ClientOptions.requestTimeoutMs}. */
   timeoutMs?: number;
   /**
@@ -522,7 +526,7 @@ export class SealantClient {
   #eventsMuted = false;
   #transport: ChannelTransport;
   #drain: Drain;
-  #traceContext: (() => TraceInput | undefined) | undefined;
+  #traceContext: (() => TraceInput | null | undefined) | undefined;
 
   constructor(stream: Duplex, options: ClientOptions = {}) {
     this.#stream = stream;
@@ -616,22 +620,28 @@ export class SealantClient {
     return new SealantClient(stream, options);
   }
 
+  /**
+   * Connect to sealantd's socket, trying `retries` times (default 100) `delayMs` apart (default
+   * 20), and reject with the last try's error. Aborting `signal` stops at once: a connection in
+   * progress is dropped and the promise rejects with the signal's reason.
+   */
   static async connect(
     socketPath: string,
-    options: ClientOptions & { retries?: number; delayMs?: number } = {},
+    options: ClientOptions & { retries?: number; delayMs?: number; signal?: AbortSignal } = {},
   ): Promise<SealantClient> {
-    const retries = options.retries ?? 100;
-    const delayMs = options.delayMs ?? 20;
-    let lastError: unknown;
+    const { retries = 100, delayMs = 20, signal, ...clientOptions } = options;
+    let lastError: unknown = new Error("connection failed");
     for (let attempt = 0; attempt < retries; attempt++) {
+      // The wait rejects only when the signal aborts: reject with its reason, as a try does.
+      if (attempt > 0) await delay(delayMs, undefined, { signal }).catch(() => Promise.reject(signal?.reason));
       try {
-        return new SealantClient(await connectOnce(socketPath), options);
+        return new SealantClient(await connectOnce(socketPath, signal), clientOptions);
       } catch (error) {
+        if (signal?.aborted) throw signal.reason;
         lastError = error;
-        await delay(delayMs);
       }
     }
-    throw lastError instanceof Error ? lastError : new Error("connection failed");
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
   static async spawn(options: ClientOptions & {
@@ -693,7 +703,7 @@ export class SealantClient {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const requestId = `req_client_${++this.#counter}`;
     // Read now, while the caller's context is the current one: a secret-env request sends later.
-    const trace = wireTrace(options.trace ?? this.#currentTrace());
+    const trace = wireTrace(options.trace === undefined ? this.#currentTrace() : options.trace);
     // Encoded now, so the command sent is the one asked for, whatever its options become.
     const frame = requestFrame(requestId, command, trace);
     const sent = create(CommandSchema, { command }).command;
@@ -718,7 +728,7 @@ export class SealantClient {
       });
   }
 
-  #currentTrace(): TraceInput | undefined {
+  #currentTrace(): TraceInput | null | undefined {
     try {
       return this.#traceContext?.();
     } catch {
@@ -1513,16 +1523,20 @@ export class SealantClient {
    * Async iterator over telemetry events (typed `EventEnvelope`; `payload` is a discriminated
    * union). Where events were lost and a critical one may be among them, `next()` throws
    * {@link EventsLaggedError} once every event before the loss is read; calling `events()` again
-   * reads on from after it. Iterators share one queue: each event goes to one of them.
+   * reads on from after it. Iterators share one queue: each event goes to one of them. `return()`
+   * ends the iterator: a `next()` it left waiting resolves done, and the next event or gap goes to
+   * another reader.
    */
   events(): AsyncIterableIterator<EventEnvelope> {
     const self = this;
+    let waiting: EventWaiter | undefined;
+    let done = false;
     return {
       [Symbol.asyncIterator]() {
         return this;
       },
       next(): Promise<IteratorResult<EventEnvelope>> {
-        if (self.#eventsMuted) return Promise.resolve({ value: undefined, done: true });
+        if (done || self.#eventsMuted) return Promise.resolve({ value: undefined, done: true });
         const queued = self.#eventQueue.shift();
         if (queued?.kind === "event") {
           self.#queuedEvents -= 1;
@@ -1535,9 +1549,30 @@ export class SealantClient {
         if (self.#closed) {
           return Promise.resolve({ value: undefined, done: true });
         }
-        return new Promise((resolve, reject) => self.#eventWaiters.push({ resolve, reject }));
+        return new Promise((resolve, reject) => {
+          const waiter: EventWaiter = {
+            resolve: (result) => {
+              if (waiting === waiter) waiting = undefined;
+              resolve(result);
+            },
+            reject: (error) => {
+              if (waiting === waiter) waiting = undefined;
+              reject(error);
+            },
+          };
+          waiting = waiter;
+          self.#eventWaiters.push(waiter);
+        });
       },
       return(): Promise<IteratorResult<EventEnvelope>> {
+        done = true;
+        // A reader that stopped waiting must not take the next event or gap from another.
+        const waiter = waiting;
+        if (waiter !== undefined) {
+          const at = self.#eventWaiters.indexOf(waiter);
+          if (at !== -1) self.#eventWaiters.splice(at, 1);
+          waiter.resolve({ value: undefined, done: true });
+        }
         return Promise.resolve({ value: undefined, done: true });
       },
     };
@@ -1764,16 +1799,28 @@ export class SealantClient {
  * when the first came (`Date.now()`). */
 type PendingFrames = { frames: StreamFrame[]; bytes: number; overflowed: boolean; since: number };
 
-function connectOnce(socketPath: string): Promise<net.Socket> {
+function connectOnce(socketPath: string, signal: AbortSignal | undefined): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
     const socket = net.createConnection(socketPath);
-    const onError = (error: Error) => {
+    const fail = (error: unknown) => {
+      signal?.removeEventListener("abort", onAbort);
       socket.destroy();
       reject(error);
     };
+    const onError = (error: Error) => fail(error);
+    const onAbort = () => {
+      socket.removeListener("error", onError);
+      fail(signal?.reason);
+    };
     socket.once("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.once("connect", () => {
       socket.removeListener("error", onError);
+      signal?.removeEventListener("abort", onAbort);
       resolve(socket);
     });
   });

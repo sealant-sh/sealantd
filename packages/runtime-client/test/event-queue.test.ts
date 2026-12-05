@@ -150,3 +150,22 @@ test("a bound that is not a positive integer is refused", () => {
   assert.throws(() => SealantClient.fromStream(conn, { maxQueuedEvents: 0 }), RangeError);
   assert.throws(() => SealantClient.fromStream(conn, { maxQueuedEventBytes: 0 }), RangeError);
 });
+
+test("an iterator returned while it waits leaves the next event and gap to another reader", async () => {
+  const conn = new MockConn();
+  const client = SealantClient.fromStream(conn, { livenessIntervalMs: Infinity });
+
+  const stopped = client.events();
+  const waiting = stopped.next();
+  await stopped.return?.();
+  assert.deepEqual(await waiting, { value: undefined, done: true });
+  assert.deepEqual(await stopped.next(), { value: undefined, done: true });
+
+  conn.event(1);
+  conn.lagged({ missed: 2n, afterSequence: 1n, resentAllCritical: false });
+  await tick();
+  const events = client.events();
+  assert.deepEqual(await read(events, 1), [1n]);
+  await assert.rejects(events.next(), EventsLaggedError);
+  client.close();
+});
