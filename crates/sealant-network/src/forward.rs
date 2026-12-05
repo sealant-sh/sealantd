@@ -270,6 +270,11 @@ impl ForwardRuntime {
     /// (`channel.output-window.v1`), what the target sends waits for the client's credits before
     /// each frame.
     ///
+    /// Nothing the target sends is read before `start` resolves: the caller resolves it once the
+    /// answer naming the channel is queued on `out_tx`, so no frame of the channel goes ahead of
+    /// it, and a target that talks first waits in its own socket meanwhile. Resolving `false`
+    /// says no answer will go out: the forward ends without a frame, as for a lost connection.
+    ///
     /// # Errors
     /// Returns the [`dial`] error, as a [`ControlError`], when the TCP connect fails, an
     /// invalid-argument error for a bound UDP forward, and the refusal when the binding is
@@ -287,6 +292,7 @@ impl ForwardRuntime {
         owner: Option<ForwardOwner>,
         out_tx: mpsc::Sender<ServerMessage>,
         window: Option<Arc<OutputWindow>>,
+        start: impl Future<Output = bool> + Send + 'static,
     ) -> Result<OpenForward, ControlError> {
         if protocol == ForwardProtocol::Udp {
             if owner.is_some() {
@@ -294,7 +300,9 @@ impl ForwardRuntime {
                     "a bound forward is TCP only".to_owned(),
                 ));
             }
-            return self.open_udp(channel_id, host, port, out_tx, window).await;
+            return self
+                .open_udp(channel_id, host, port, out_tx, window, start)
+                .await;
         }
         let deadline = Instant::now() + CONNECT_DEADLINE;
         let stream = match &owner {
@@ -353,9 +361,12 @@ impl ForwardRuntime {
         let write_pump = gateway_to_socket.abort_handle();
         let registry = self.inner.clone();
         let socket_to_gateway = tokio::spawn(async move {
-            let end =
+            let end = if start.await {
                 pump_socket_to_gateway(read_half, s2g_channel.clone(), out_tx, owner_exit, window)
-                    .await;
+                    .await
+            } else {
+                PumpEnd::Disconnected
+            };
             let _ = ended_tx.send(());
             if matches!(end, PumpEnd::Eof) {
                 let _ = tokio::time::timeout(FLUSH_AFTER_END, wrote).await;
@@ -395,6 +406,7 @@ impl ForwardRuntime {
         port: u16,
         out_tx: mpsc::Sender<ServerMessage>,
         window: Option<Arc<OutputWindow>>,
+        start: impl Future<Output = bool> + Send + 'static,
     ) -> Result<OpenForward, ControlError> {
         let socket = UdpSocket::bind(("0.0.0.0", 0)).await.map_err(|e| {
             ControlError::new(
@@ -421,6 +433,9 @@ impl ForwardRuntime {
         let s2g_socket = Arc::clone(&socket);
         let socket_to_gateway = tokio::spawn(async move {
             let _ended = ended_tx;
+            if !start.await {
+                return;
+            }
             let mut buf = vec![0u8; UDP_BUF];
             let mut seq: u64 = 0;
             loop {
@@ -626,7 +641,7 @@ async fn pump_socket_to_gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sealant_protocol::Base64Bytes;
+    use sealant_protocol::{Base64Bytes, ControlResponse, RequestId};
     use tokio::net::TcpListener;
 
     /// Loopback echo: open a forward to an echo server, send bytes inbound, read them back as
@@ -663,6 +678,7 @@ mod tests {
                 None,
                 out_tx,
                 None,
+                std::future::ready(true),
             )
             .await
             .expect("open forward")
@@ -747,6 +763,7 @@ mod tests {
                 None,
                 out_tx,
                 None,
+                std::future::ready(true),
             )
             .await
             .expect("open forward")
@@ -787,6 +804,7 @@ mod tests {
                 None,
                 out_tx,
                 None,
+                std::future::ready(true),
             )
             .await
             .expect("open forward");
@@ -815,6 +833,121 @@ mod tests {
         })
         .await
         .expect("the forward leaves the runtime by itself");
+    }
+
+    /// A target that sends more than a client's early-data mark (256 KiB) as soon as it accepts.
+    async fn talks_first(bytes: usize) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            let _ = s.write_all(&vec![7u8; bytes]).await;
+        });
+        port
+    }
+
+    /// The answer naming the channel goes on the queue before anything the target sent, however
+    /// much it sends at once: the start stands for the control server, which queues the answer
+    /// and only then lets the forward go.
+    #[tokio::test]
+    async fn a_target_that_talks_first_is_sent_after_the_answer() {
+        const BURST: usize = 1024 * 1024;
+        let port = talks_first(BURST).await;
+        let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(256);
+        let answer = out_tx.clone();
+        let start = async move {
+            let opened = ControlResponse::accepted(RequestId::new("open"));
+            answer.send(ServerMessage::Response(opened)).await.is_ok()
+        };
+        let rt = ForwardRuntime::new();
+        let _opened = rt
+            .open(
+                ChannelId::new("chan_talks"),
+                "127.0.0.1",
+                port,
+                ForwardProtocol::Tcp,
+                None,
+                out_tx,
+                None,
+                start,
+            )
+            .await
+            .expect("open forward");
+
+        match out_rx.recv().await.expect("first message") {
+            ServerMessage::Response(response) => assert_eq!(response.request_id.as_str(), "open"),
+            other => panic!("the answer goes first, got {other:?}"),
+        }
+        let mut got = 0;
+        loop {
+            match out_rx.recv().await.expect("out frame") {
+                ServerMessage::Stream(StreamFrame {
+                    payload: StreamPayload::Data { data },
+                    ..
+                }) => got += data.as_slice().len(),
+                ServerMessage::Stream(StreamFrame {
+                    payload: StreamPayload::End(end),
+                    ..
+                }) => {
+                    assert!(end.error.is_none(), "clean end: {end:?}");
+                    break;
+                }
+                other => panic!("expected data or end, got {other:?}"),
+            }
+        }
+        assert_eq!(got, BURST, "every byte follows the answer");
+    }
+
+    /// A forward whose answer never goes out (its client left) sends nothing, closes its socket
+    /// with what the target sent unread, and leaves the runtime.
+    #[tokio::test]
+    async fn a_forward_whose_answer_never_goes_out_closes_unread() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (closed_tx, closed) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            s.write_all(b"hello").await.expect("write");
+            let mut b = [0u8; 16];
+            // EOF, or a reset: the daemon closed with the greeting unread.
+            while let Ok(n) = s.read(&mut b).await
+                && n > 0
+            {}
+            let _ = closed_tx.send(());
+        });
+
+        let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(8);
+        let rt = ForwardRuntime::new();
+        let opened = rt
+            .open(
+                ChannelId::new("chan_unanswered"),
+                "127.0.0.1",
+                port,
+                ForwardProtocol::Tcp,
+                None,
+                out_tx,
+                None,
+                std::future::ready(false),
+            )
+            .await
+            .expect("open forward");
+
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the target sees its socket close")
+            .expect("closed signal");
+        let sent = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("the forward lets go of the queue");
+        assert!(sent.is_none(), "nothing goes out: {sent:?}");
+        let _ = opened.ended.await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rt.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the forward leaves the runtime");
     }
 
     /// UDP loopback echo: datagram boundaries must survive both directions —
@@ -849,6 +982,7 @@ mod tests {
                 None,
                 out_tx,
                 None,
+                std::future::ready(true),
             )
             .await
             .expect("open udp forward")
@@ -927,6 +1061,7 @@ mod tests {
                 None,
                 out_tx,
                 None,
+                std::future::ready(true),
             )
             .await
             .expect_err("nothing listens on a bound port");
