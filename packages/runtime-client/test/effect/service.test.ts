@@ -260,7 +260,7 @@ it.effect("a request carries the fiber's span, and nothing while propagation is 
   }).pipe(Effect.withSpan("test.outer"), Effect.provide(layerWithTraceHook)),
 );
 
-it.effect("with tracing turned off there is no trace context, and requests carry none", () =>
+it.effect("with tracing turned off there is no trace context, and requests carry none, whatever the client's own hook", () =>
   Effect.gen(function* () {
     const runtime = yield* SealantRuntimeClient;
     const sealantd = yield* SealantRuntimeTest;
@@ -269,12 +269,16 @@ it.effect("with tracing turned off there is no trace context, and requests carry
     assert.strictEqual(span.traceId, "noop");
     assert.strictEqual(effectTraceContext(), undefined);
     yield* runtime.health();
-    const [request] = (yield* sealantd.sent).requests;
-    assert.strictEqual(request?.trace, undefined);
+    yield* runtime.health().pipe(Effect.provideService(Tracer.DisablePropagation, true));
+    const [untraced, disabled] = (yield* sealantd.sent).requests;
+    assert.strictEqual(untraced?.command?.command.case, "runtimeHealth");
+    assert.strictEqual(untraced?.trace, undefined);
+    assert.strictEqual(disabled?.command?.command.case, "runtimeHealth");
+    assert.strictEqual(disabled?.trace, undefined);
   }).pipe(
     Effect.withSpan("test.untraced"),
     Effect.provideService(References.TracerEnabled, false),
-    Effect.provide(layerTest),
+    Effect.provide(layerWithTraceHook),
   ),
 );
 

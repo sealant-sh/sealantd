@@ -73,9 +73,9 @@ function eventsError(cause: unknown): SealantEventsLaggedError | SealantClientEr
 /** Send a request with the fiber's abort signal and its span as the trace context. */
 const send = <A>(f: (options: RequestOptions) => Promise<A>): Effect.Effect<A, RuntimeClientError> =>
   Effect.tryPromise({
-    // Runs on the calling fiber, so the trace context is that fiber's, or `null` when it turned
-    // propagation off: never the client's own hook.
-    try: (signal) => f({ signal, trace: effectTraceContext() }),
+    // Runs on the calling fiber, so the trace context is that fiber's, or `null` when it has none
+    // to send (propagation or tracing turned off): never the client's own hook.
+    try: (signal) => f({ signal, trace: effectTraceContext() ?? null }),
     catch: requestError,
   });
 
@@ -104,7 +104,15 @@ const acquireAborting = <A, E>(
         Effect.onInterrupt(() =>
           Effect.sync(() => {
             controller.abort();
-            started.then(release, () => {});
+            // A throwing release must not become an unhandled rejection.
+            started.then(
+              (value) => {
+                try {
+                  release(value);
+                } catch {}
+              },
+              () => {},
+            );
           }),
         ),
         Effect.tap((value) => Effect.addFinalizer(() => Effect.sync(() => release(value)))),
@@ -118,8 +126,9 @@ const open = <A extends { readonly channel: Channel; readonly stderrChannel?: Ch
   f: (options: RequestOptions) => Promise<A>,
 ): Effect.Effect<A, RuntimeClientError, Scope.Scope> =>
   acquireAborting(
-    // Called on the calling fiber, inside its span.
-    (signal) => f({ signal, trace: effectTraceContext() }),
+    // Called on the calling fiber, inside its span; `null` keeps the client's own hook out, as in
+    // `send`.
+    (signal) => f({ signal, trace: effectTraceContext() ?? null }),
     requestError,
     ({ channel, stderrChannel }) => {
       channel.destroy();
