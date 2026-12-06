@@ -301,10 +301,32 @@ fn drop_tombstone(entry: &SessionEntry, why: Ended) {
 /// Running sessions live in `running`; when a leader exits its entry moves to `finished` as a
 /// tombstone (state, exit code, journal) so clients can still observe the exit and replay the
 /// scrollback. Tombstones are dropped on an explicit `closeSession` or by FIFO eviction.
+///
+/// One lock holds both, so the move from `running` to `finished` is a single step: every lookup
+/// finds a session in one or the other, never in neither.
 #[derive(Debug, Default)]
 pub struct SessionRegistry {
-    inner: Mutex<HashMap<SessionId, Arc<SessionEntry>>>,
-    finished: Mutex<Vec<Arc<SessionEntry>>>,
+    sessions: Mutex<Sessions>,
+    /// Runs inside [`SessionRegistry::finish`], after a session leaves `running` and before it
+    /// lands in `finished`, so a test can look it up mid-move.
+    #[cfg(test)]
+    on_move: std::sync::OnceLock<MoveHook>,
+}
+
+#[derive(Debug, Default)]
+struct Sessions {
+    running: HashMap<SessionId, Arc<SessionEntry>>,
+    finished: Vec<Arc<SessionEntry>>,
+}
+
+#[cfg(test)]
+struct MoveHook(Box<dyn Fn(&SessionId) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for MoveHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MoveHook")
+    }
 }
 
 impl SessionRegistry {
@@ -314,87 +336,101 @@ impl SessionRegistry {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Arc<SessionEntry>>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn lock_finished(&self) -> std::sync::MutexGuard<'_, Vec<Arc<SessionEntry>>> {
-        self.finished.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn insert(&self, entry: Arc<SessionEntry>) {
-        self.lock().insert(entry.session_id.clone(), entry);
+        self.lock().running.insert(entry.session_id.clone(), entry);
     }
 
     /// Look up a session — running first, then exited tombstones.
     #[must_use]
     pub fn get(&self, id: &SessionId) -> Option<Arc<SessionEntry>> {
-        if let Some(entry) = self.lock().get(id).cloned() {
-            return Some(entry);
-        }
-        self.lock_finished()
-            .iter()
-            .find(|e| &e.session_id == id)
+        let sessions = self.lock();
+        sessions
+            .running
+            .get(id)
+            .or_else(|| sessions.finished.iter().find(|e| &e.session_id == id))
             .cloned()
     }
 
     /// Look up a *running* session only.
     #[must_use]
     pub fn get_running(&self, id: &SessionId) -> Option<Arc<SessionEntry>> {
-        self.lock().get(id).cloned()
+        self.lock().running.get(id).cloned()
     }
 
     /// Move a running session to the finished tombstones (evicting the oldest beyond the cap).
     fn finish(&self, id: &SessionId) -> Option<Arc<SessionEntry>> {
-        let entry = self.lock().remove(id)?;
-        let mut finished = self.lock_finished();
-        finished.push(entry.clone());
-        if finished.len() > MAX_FINISHED_SESSIONS {
-            drop_tombstone(&finished.remove(0), EVICTED);
+        let mut sessions = self.lock();
+        let entry = sessions.running.remove(id)?;
+        #[cfg(test)]
+        if let Some(hook) = self.on_move.get() {
+            (hook.0)(id);
+        }
+        sessions.finished.push(entry.clone());
+        if sessions.finished.len() > MAX_FINISHED_SESSIONS {
+            drop_tombstone(&sessions.finished.remove(0), EVICTED);
         }
         Some(entry)
     }
 
     /// Drop an exited session's tombstone (and its journal files). Returns whether one existed.
     fn remove_finished(&self, id: &SessionId) -> bool {
-        let mut finished = self.lock_finished();
-        let Some(pos) = finished.iter().position(|e| &e.session_id == id) else {
+        let mut sessions = self.lock();
+        let Some(pos) = sessions.finished.iter().position(|e| &e.session_id == id) else {
             return false;
         };
-        drop_tombstone(&finished.remove(pos), REMOVED);
+        drop_tombstone(&sessions.finished.remove(pos), REMOVED);
         true
     }
 
     /// Number of running sessions.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().running.len()
     }
 
     /// Whether there are no running sessions.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().running.is_empty()
     }
 
     /// Summaries of all sessions: running first, then retained exited tombstones.
     #[must_use]
     pub fn list(&self) -> Vec<SessionSummary> {
-        let mut out: Vec<SessionSummary> = self.lock().values().map(|e| e.summary()).collect();
-        out.extend(self.lock_finished().iter().map(|e| e.summary()));
-        out
+        let sessions = self.lock();
+        sessions
+            .running
+            .values()
+            .chain(&sessions.finished)
+            .map(|e| e.summary())
+            .collect()
     }
 
     /// Snapshot of all running session entries.
     #[must_use]
     pub fn entries(&self) -> Vec<Arc<SessionEntry>> {
-        self.lock().values().cloned().collect()
+        self.lock().running.values().cloned().collect()
+    }
+
+    /// Snapshot of every session entry: running, then retained exited tombstones.
+    fn all_entries(&self) -> Vec<Arc<SessionEntry>> {
+        let sessions = self.lock();
+        sessions
+            .running
+            .values()
+            .chain(&sessions.finished)
+            .cloned()
+            .collect()
     }
 
     /// All running session leader pids.
     #[must_use]
     pub fn pids(&self) -> Vec<i32> {
-        self.lock().values().map(|e| e.pid).collect()
+        self.lock().running.values().map(|e| e.pid).collect()
     }
 }
 
@@ -986,9 +1022,7 @@ impl SessionRuntime {
     /// Detaching an unknown or stale channel is a no-op.
     pub fn detach(&self, channel_id: &ChannelId) {
         // A settled session can still have a subscriber draining its final journal bytes.
-        let mut entries = self.registry.entries();
-        entries.extend(self.registry.lock_finished().iter().cloned());
-        for entry in entries {
+        for entry in self.registry.all_entries() {
             if entry
                 .attached
                 .lock()
@@ -2980,6 +3014,55 @@ mod tests {
         .await
         .expect("detach cancels the blocked sender, including on a tombstone");
         assert!(rt.attachment_is_clear(&opened.session_id));
+    }
+
+    /// A session moving from running to its tombstone is never missing: a lookup made in the
+    /// middle of the move either waits for it or finds the session. Attach, output reads, resize
+    /// and close all look sessions up this way.
+    #[tokio::test]
+    async fn a_session_is_found_while_it_moves_to_its_tombstone() {
+        let rt = runtime();
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let seen_tx = Mutex::new(Some(seen_tx));
+        let registry = Arc::downgrade(&rt.registry);
+        let hook = MoveHook(Box::new(move |id: &SessionId| {
+            let Some(seen_tx) = seen_tx.lock().expect("hook").take() else {
+                return;
+            };
+            let (step_tx, step_rx) = std::sync::mpsc::channel();
+            let registry = registry.upgrade().expect("registry");
+            let id = id.clone();
+            // Look the session up from another thread while the move is under way. When the move
+            // holds the registry, the lookup waits for it, so let the move finish first; when it
+            // does not, look up now, inside the move.
+            std::thread::spawn(move || {
+                let waits = matches!(
+                    registry.sessions.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                if waits {
+                    step_tx.send(()).expect("step");
+                }
+                let found = registry.get(&id).is_some();
+                let listed = registry.list().iter().any(|s| s.session_id == id);
+                if !waits {
+                    step_tx.send(()).expect("step");
+                }
+                let _ = seen_tx.send((found, listed));
+            });
+            step_rx.recv().expect("the lookup thread steps");
+        }));
+        rt.registry.on_move.set(hook).expect("one hook");
+        let opened = rt
+            .open(session_args(&["-c", "exit 0"], 80, 24))
+            .expect("open");
+        let _group = GroupGuard { pgid: opened.pid };
+        let (found, listed) = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+            .await
+            .expect("the session settles")
+            .expect("the lookup ran");
+        assert!(found, "a lookup during the move found no session");
+        assert!(listed, "a list during the move left the session out");
     }
 
     #[tokio::test]
