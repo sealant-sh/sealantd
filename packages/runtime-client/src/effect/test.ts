@@ -1,5 +1,8 @@
+// @sealant/runtime-client/effect/test
+//
 // A test layer: the real client and services over an in-process stand-in for sealantd, which a
-// test scripts and inspects through `SealantRuntimeTest`.
+// test scripts and inspects through `SealantRuntimeTest`. Its own entry point, so production
+// bundles of `@sealant/runtime-client/effect` carry none of it.
 
 import { Buffer } from "node:buffer";
 import { Duplex } from "node:stream";
@@ -138,9 +141,18 @@ class StandIn extends Duplex {
         if (found !== undefined) return Effect.succeed(found);
         const wake = Deferred.makeUnsafe<void>();
         this.#wakers.push(wake);
-        return Effect.flatMap(Deferred.await(wake), look);
+        return Deferred.await(wake).pipe(
+          // A wait that is interrupted leaves no waker behind; a woken one is gone already.
+          Effect.ensuring(Effect.sync(() => this.#forget(wake))),
+          Effect.flatMap(look),
+        );
       });
     return look();
+  }
+
+  #forget(wake: Deferred.Deferred<void>): void {
+    const at = this.#wakers.indexOf(wake);
+    if (at !== -1) this.#wakers.splice(at, 1);
   }
 
   #receive(message: ClientMessage): void {

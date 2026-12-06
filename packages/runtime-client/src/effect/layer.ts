@@ -16,7 +16,7 @@ import {
   type OpenSftpOptions,
   type RequestOptions,
 } from "../client.js";
-import { okResult, SealantError, type CommandInit, type OpenForwardOptions } from "../wire.js";
+import { okResult, SealantError, type OpenForwardOptions } from "../wire.js";
 import {
   SealantClientError,
   SealantDaemonError,
@@ -25,6 +25,7 @@ import {
   SealantRuntimeEvents,
   SealantTimeoutError,
   type ConnectOptions,
+  type RequestCommand,
   type RuntimeClientError,
 } from "./service.js";
 import { effectTraceContext } from "./trace.js";
@@ -92,7 +93,13 @@ const acquireAborting = <A, E>(
   Effect.uninterruptibleMask((restore) =>
     Effect.suspend(() => {
       const controller = new AbortController();
-      const started = start(controller.signal);
+      let started: Promise<A>;
+      try {
+        started = start(controller.signal);
+      } catch (cause) {
+        // A synchronous throw acquired nothing: it is a failure like a rejection.
+        return Effect.fail(onError(cause));
+      }
       return restore(Effect.tryPromise({ try: () => started, catch: onError })).pipe(
         Effect.onInterrupt(() =>
           Effect.sync(() => {
@@ -122,9 +129,35 @@ const open = <A extends { readonly channel: Channel; readonly stderrChannel?: Ch
 
 // ===================== the services over a client =====================
 
+/** The method to use for a command that opens a channel, or undefined when it opens none. */
+function channelOpener(command: RequestCommand): string | undefined {
+  // Widened: a caller may have cast past `RequestCommand`.
+  const { case: name, value } = command as { case: string | undefined; value?: { attach?: boolean } };
+  switch (name) {
+    case "attachSession":
+      return "attachSession";
+    case "openForward":
+      return "openForward";
+    case "openSftp":
+      return "openSftp";
+    case "exec":
+      return value?.attach === true ? "execAttached" : undefined;
+    default:
+      return undefined;
+  }
+}
+
 /** {@link SealantRuntimeClient} over `client`. */
 function makeClient(client: SealantClient): SealantRuntimeClient["Service"] {
-  const request = Effect.fn("SealantRuntimeClient.request")(function* (command: CommandInit) {
+  const request = Effect.fn("SealantRuntimeClient.request")(function* (command: RequestCommand) {
+    // The type keeps channel openers out; this keeps out a caller who casts past it.
+    const opener = channelOpener(command);
+    if (opener !== undefined) {
+      return yield* new SealantClientError({
+        message: `request does not send ${command.case}, which opens a channel: use ${opener}, which closes it with its scope`,
+        cause: undefined,
+      });
+    }
     return yield* send(async (options) => okResult(await client.request(command, options)).result);
   });
   const health = Effect.fn("SealantRuntimeClient.health")(function* () {
@@ -298,13 +331,19 @@ export function fromClient(
 
 // ===================== connecting =====================
 
+/** Node's error for a socket it could not reach (none there yet, or nothing listening): another
+ * try may succeed. Anything else, such as an option out of range, fails the same way every time. */
+const isDialError = (cause: unknown): boolean =>
+  cause instanceof Error && (cause as NodeJS.ErrnoException).syscall === "connect";
+
 /**
- * Connect to sealantd, trying up to `retries` times `delayMs` apart, and close the connection when
- * the scope closes. Interrupting it stops at once, between tries or during one; a connection made
- * as it is interrupted is closed. The client takes {@link effectTraceContext} as its
- * `traceContext` unless the options name another.
+ * Connect to sealantd, trying up to `retries` times `delayMs` apart while its socket cannot be
+ * reached, and close the connection when the scope closes. Options out of range fail at once,
+ * before any socket opens. Interrupting it stops at once, between tries or during one; a
+ * connection made as it is interrupted is closed. The client takes {@link effectTraceContext} as
+ * its `traceContext` unless the options name another.
  */
-export const make: (
+export const connect: (
   options: ConnectOptions,
 ) => Effect.Effect<
   Context.Context<SealantRuntimeClient | SealantRuntimeEvents>,
@@ -312,7 +351,7 @@ export const make: (
   Scope.Scope
 > = Effect.fn("SealantRuntimeClient.connect")(function* (options: ConnectOptions) {
   const { socketPath, retries = 100, delayMs = 20, ...clientOptions } = options;
-  const attempt = acquireAborting(
+  const attempt: Effect.Effect<SealantClient, SealantClientError, Scope.Scope> = acquireAborting(
     (signal) =>
       SealantClient.connect(socketPath, {
         ...clientOptions,
@@ -320,22 +359,22 @@ export const make: (
         retries: 1,
         signal,
       }),
-    (cause) => cause,
+    (cause) =>
+      new SealantClientError({
+        message: isDialError(cause)
+          ? `could not connect to sealantd at ${socketPath}: ${messageOf(cause)}`
+          : `could not start a client for sealantd at ${socketPath}: ${messageOf(cause)}`,
+        cause,
+      }),
     (client) => client.close(),
   );
   const client = yield* attempt.pipe(
-    Effect.retry(
-      Schedule.spaced(Duration.millis(delayMs)).pipe(
+    Effect.retry({
+      schedule: Schedule.spaced(Duration.millis(delayMs)).pipe(
         Schedule.upTo({ times: Math.max(0, retries - 1) }),
       ),
-    ),
-    Effect.mapError(
-      (cause) =>
-        new SealantClientError({
-          message: `could not connect to sealantd at ${socketPath}: ${messageOf(cause)}`,
-          cause,
-        }),
-    ),
+      while: (error) => isDialError(error.cause),
+    }),
   );
   return fromClient(client);
 });
@@ -346,7 +385,7 @@ export const make: (
 export const layer = (
   options: ConnectOptions,
 ): Layer.Layer<SealantRuntimeClient | SealantRuntimeEvents, SealantClientError> =>
-  Layer.effectContext(make(options));
+  Layer.effectContext(connect(options));
 
 /**
  * {@link layer} with its options read through `Config`:
@@ -361,7 +400,7 @@ export const layerConfig = (
 > =>
   Layer.effectContext(
     Effect.gen(function* () {
-      return yield* make(yield* Config.unwrap(config));
+      return yield* connect(yield* Config.unwrap(config));
     }),
   );
 

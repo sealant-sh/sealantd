@@ -458,6 +458,46 @@ function checkOutputWindow(bytes: number, name: string): number {
   return bytes;
 }
 
+/** {@link ClientOptions}' limits, with their defaults, once checked. */
+interface CheckedClientOptions {
+  readonly maxQueuedEvents: number;
+  readonly maxQueuedEventBytes: number;
+  readonly livenessIntervalMs: number;
+  readonly requestTimeoutMs: number;
+  readonly maxChannelInboundBytes: number;
+  readonly outputWindowBytes: number;
+}
+
+/** Check `options`' limits, throwing a `RangeError` for the first one out of range. */
+function checkClientOptions(options: ClientOptions): CheckedClientOptions {
+  const positive = (value: number, name: string): number => {
+    if (!(Number.isSafeInteger(value) && value > 0)) {
+      throw new RangeError(`${name} must be a positive integer, got ${value}`);
+    }
+    return value;
+  };
+  return {
+    maxQueuedEvents: positive(options.maxQueuedEvents ?? DEFAULT_MAX_QUEUED_EVENTS, "maxQueuedEvents"),
+    maxQueuedEventBytes: positive(
+      options.maxQueuedEventBytes ?? DEFAULT_MAX_QUEUED_EVENT_BYTES,
+      "maxQueuedEventBytes",
+    ),
+    livenessIntervalMs: checkTimeout(
+      options.livenessIntervalMs ?? DEFAULT_LIVENESS_INTERVAL_MS,
+      "livenessIntervalMs",
+    ),
+    requestTimeoutMs: checkTimeout(
+      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      "requestTimeoutMs",
+    ),
+    maxChannelInboundBytes: positive(
+      options.maxChannelInboundBytes ?? DEFAULT_MAX_CHANNEL_INBOUND_BYTES,
+      "maxChannelInboundBytes",
+    ),
+    outputWindowBytes: checkOutputWindow(options.outputWindowBytes ?? 0, "outputWindowBytes"),
+  };
+}
+
 /** A connected, typed control client for one sealantd instance. */
 export class SealantClient {
   #stream: Duplex;
@@ -529,33 +569,16 @@ export class SealantClient {
   #traceContext: (() => TraceInput | null | undefined) | undefined;
 
   constructor(stream: Duplex, options: ClientOptions = {}) {
+    const checked = checkClientOptions(options);
     this.#stream = stream;
     this.#traceContext = options.traceContext;
-    const maxQueued = options.maxQueuedEvents ?? DEFAULT_MAX_QUEUED_EVENTS;
-    if (!(Number.isSafeInteger(maxQueued) && maxQueued > 0)) {
-      throw new RangeError(`maxQueuedEvents must be a positive integer, got ${maxQueued}`);
-    }
-    this.#maxQueuedEvents = maxQueued;
-    const maxQueuedBytes = options.maxQueuedEventBytes ?? DEFAULT_MAX_QUEUED_EVENT_BYTES;
-    if (!(Number.isSafeInteger(maxQueuedBytes) && maxQueuedBytes > 0)) {
-      throw new RangeError(`maxQueuedEventBytes must be a positive integer, got ${maxQueuedBytes}`);
-    }
-    this.#maxQueuedEventBytes = maxQueuedBytes;
-    const liveness = checkTimeout(
-      options.livenessIntervalMs ?? DEFAULT_LIVENESS_INTERVAL_MS,
-      "livenessIntervalMs",
-    );
-    this.#requestTimeoutMs = checkTimeout(
-      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-      "requestTimeoutMs",
-    );
+    this.#maxQueuedEvents = checked.maxQueuedEvents;
+    this.#maxQueuedEventBytes = checked.maxQueuedEventBytes;
+    const liveness = checked.livenessIntervalMs;
+    this.#requestTimeoutMs = checked.requestTimeoutMs;
     this.#onEventsLagged = options.onEventsLagged;
-    const maxInbound = options.maxChannelInboundBytes ?? DEFAULT_MAX_CHANNEL_INBOUND_BYTES;
-    if (!(Number.isSafeInteger(maxInbound) && maxInbound > 0)) {
-      throw new RangeError(`maxChannelInboundBytes must be a positive integer, got ${maxInbound}`);
-    }
-    this.#maxChannelInboundBytes = maxInbound;
-    this.#outputWindowBytes = checkOutputWindow(options.outputWindowBytes ?? 0, "outputWindowBytes");
+    this.#maxChannelInboundBytes = checked.maxChannelInboundBytes;
+    this.#outputWindowBytes = checked.outputWindowBytes;
     this.#drain = new Drain(stream);
     // The transport every Channel uses to mux outbound frames back over this one connection.
     this.#transport = {
@@ -630,15 +653,27 @@ export class SealantClient {
     options: ClientOptions & { retries?: number; delayMs?: number; signal?: AbortSignal } = {},
   ): Promise<SealantClient> {
     const { retries = 100, delayMs = 20, signal, ...clientOptions } = options;
+    // Bad options reject before any socket opens: no try could fix them.
+    checkClientOptions(clientOptions);
     let lastError: unknown = new Error("connection failed");
     for (let attempt = 0; attempt < retries; attempt++) {
       // The wait rejects only when the signal aborts: reject with its reason, as a try does.
       if (attempt > 0) await delay(delayMs, undefined, { signal }).catch(() => Promise.reject(signal?.reason));
+      let socket: net.Socket;
       try {
-        return new SealantClient(await connectOnce(socketPath, signal), clientOptions);
+        socket = await connectOnce(socketPath, signal);
       } catch (error) {
         if (signal?.aborted) throw signal.reason;
         lastError = error;
+        continue;
+      }
+      // The socket is ours until a client takes it: one that fails to build closes it, and is not
+      // tried again.
+      try {
+        return new SealantClient(socket, clientOptions);
+      } catch (error) {
+        socket.destroy();
+        throw error;
       }
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));

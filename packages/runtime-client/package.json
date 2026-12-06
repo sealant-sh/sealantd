@@ -17,6 +17,10 @@
     "./effect": {
       "types": "./dist/effect.d.ts",
       "import": "./dist/effect.js"
+    },
+    "./effect/test": {
+      "types": "./dist/effect/test.d.ts",
+      "import": "./dist/effect/test.js"
     }
   },
   "files": [
@@ -30,7 +34,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test test/*.test.ts && tsc -p test/effect && vitest run",
     "clean": "rm -rf dist",
     "lint": "oxlint .",
     "prepublishOnly": "pnpm run build"
@@ -48,6 +52,8 @@
     }
   },
   "devDependencies": {
-    "effect": "^4.0.5"
+    "@effect/vitest": "4.0.5",
+    "effect": "^4.0.5",
+    "vitest": "~5.1.2"
   }
 }

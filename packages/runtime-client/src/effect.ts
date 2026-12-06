@@ -16,12 +16,12 @@
 //
 //   SealantClient.fromStream(duplex, { traceContext: effectTraceContext })
 //
-// Tests use `layerTest`: the real client over a stand-in sealantd that `SealantRuntimeTest`
-// scripts.
+// Tests import `layerTest` from `@sealant/runtime-client/effect/test`: the real client over a
+// stand-in sealantd that `SealantRuntimeTest` scripts. It is kept out of this entry point so
+// production bundles carry none of it.
 //
 // `effect` is an optional peer dependency: only this entry point imports it.
 
 export * from "./effect/service.js";
-export { fromClient, layer, layerConfig, layerFromClient, make } from "./effect/layer.js";
-export * from "./effect/test.js";
+export { connect, fromClient, layer, layerConfig, layerFromClient } from "./effect/layer.js";
 export { effectTraceContext } from "./effect/trace.js";

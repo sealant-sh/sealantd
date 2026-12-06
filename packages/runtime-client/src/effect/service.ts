@@ -101,6 +101,26 @@ export const RuntimeClientError = Schema.Union([
 ]);
 export type RuntimeClientError = typeof RuntimeClientError.Type;
 
+// ===================== requests =====================
+
+type Command = NonNullable<CommandInit>;
+
+/** A command that opens a channel. Each has its own method, which closes the channel with its
+ * scope: `attachSession`, `openForward`, `openSftp`, and `execAttached` for an attached `exec`. */
+type ChannelOpenerCase = "attachSession" | "openForward" | "openSftp";
+
+/**
+ * What {@link SealantRuntimeClientService.request} sends: any command but the ones that open a
+ * channel, and `exec` only unattached. A channel opened through `request` would have no scope to
+ * close it.
+ */
+export type RequestCommand =
+  | Exclude<Command, { case: ChannelOpenerCase | "exec" | undefined }>
+  | {
+      readonly case: "exec";
+      readonly value: Extract<Command, { case: "exec" }>["value"] & { readonly attach?: false };
+    };
+
 // ===================== attachments =====================
 
 /** An attached session's channel, closed (detached on sealantd) when its scope closes. */
@@ -142,10 +162,11 @@ export interface SealantRuntimeClientService {
   /**
    * Send any command and answer its result, for commands with no method of their own
    * (`captureStatus`, `dotfilesApply`, `closeStdin`, ...). A control error fails with
-   * {@link SealantDaemonError}.
+   * {@link SealantDaemonError}. It takes no command that opens a channel ({@link RequestCommand}):
+   * use the method that scopes it, such as `attachSession` or `openForward`.
    */
   readonly request: (
-    command: CommandInit,
+    command: RequestCommand,
   ) => Effect.Effect<CommandResult["result"], RuntimeClientError>;
   readonly health: () => Effect.Effect<HealthReport, RuntimeClientError>;
   readonly getCapabilities: () => Effect.Effect<Capabilities, RuntimeClientError>;
