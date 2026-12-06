@@ -190,6 +190,22 @@ it.effect("a layer that cannot reach sealantd tries again only as the clock move
   }),
 );
 
+it.effect("with retries of 0, or below, or NaN, the layer makes no try, as SealantClient.connect does", () =>
+  Effect.gen(function* () {
+    // sealantd is listening: a single try would connect.
+    const { socketPath, server } = yield* healthSocket;
+    const dial = vi.spyOn(net, "createConnection");
+    for (const retries of [0, -1, Number.NaN]) {
+      const error = yield* Effect.flip(Layer.build(layer({ socketPath, retries })));
+      assert.strictEqual(error._tag, "SealantClientError");
+      assert.include(error.message, `could not connect to sealantd at ${socketPath}: retries is ${retries}`);
+    }
+    assert.strictEqual(dial.mock.calls.length, 0);
+    yield* nextTurn;
+    assert.strictEqual(yield* openConnections(server), 0);
+  }),
+);
+
 it.effect("options out of range fail at once, with no socket opened and no try again", () =>
   Effect.gen(function* () {
     const { socketPath, server } = yield* healthSocket;

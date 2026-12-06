@@ -270,7 +270,7 @@ export class SealantRuntimeEvents extends Context.Service<
 /** Where and how to connect: the socket path, `SealantClient`'s options, and how to retry. */
 export interface ConnectOptions extends ClientOptions {
   readonly socketPath: string;
-  /** How many times to try connecting (default 100). */
+  /** How many times to try connecting, the first try included (default 100). 0 makes no try. */
   readonly retries?: number;
   /** How long to wait between tries, in ms (default 20). */
   readonly delayMs?: number;
