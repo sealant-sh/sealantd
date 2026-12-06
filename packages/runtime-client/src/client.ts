@@ -104,6 +104,12 @@ export const DEFAULT_LIVENESS_INTERVAL_MS = 30 * 1000;
  */
 const CLAIM_PAUSE_STALL_MS = 30 * 1000;
 
+/**
+ * How long {@link SealantClient.closeAndWait} waits for the connection to close before destroying
+ * it: 1 second. sealantd closes its side as soon as the client ends its own.
+ */
+export const DEFAULT_CLOSE_TIMEOUT_MS = 1000;
+
 /** How long a request waits for its answer, by default: 10 minutes. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -1616,6 +1622,34 @@ export class SealantClient {
   close(): void {
     this.#drain.fail(new Error("client is closed"));
     this.#stream.end();
+  }
+
+  /**
+   * {@link close}, then wait for the connection to close. A peer that keeps its side open past
+   * `timeoutMs` (default {@link DEFAULT_CLOSE_TIMEOUT_MS}) has the connection destroyed, so the
+   * promise always settles, and never rejects.
+   */
+  closeAndWait(timeoutMs: number = DEFAULT_CLOSE_TIMEOUT_MS): Promise<void> {
+    const stream = this.#stream;
+    return new Promise((resolve) => {
+      if (stream.closed) {
+        this.close();
+        resolve();
+        return;
+      }
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        stream.off("close", done);
+        stream.destroy();
+        // Settles even for a stream that emits no "close" once destroyed.
+        resolve();
+      }, timeoutMs);
+      stream.once("close", done);
+      this.close();
+    });
   }
 
   #onData(chunk: Buffer): void {

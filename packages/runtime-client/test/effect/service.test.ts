@@ -15,13 +15,16 @@ import { setImmediate } from "node:timers/promises";
 import { fromBinary } from "@bufbuild/protobuf";
 import { afterEach, assert, expect, it, vi } from "@effect/vitest";
 import {
+  Cause,
   Config,
   ConfigProvider,
+  Context,
   Deferred,
   Effect,
   Exit,
   Fiber,
   Layer,
+  Logger,
   References,
   Schema,
   Stream,
@@ -29,12 +32,13 @@ import {
 } from "effect";
 import { TestClock } from "effect/testing";
 
-import { SealantError } from "@sealant/runtime-client";
+import { SealantError, type Channel, type SealantClient } from "@sealant/runtime-client";
 import {
   SealantDaemonError,
   SealantRuntimeClient,
   SealantRuntimeEvents,
   effectTraceContext,
+  fromClient,
   layer,
   layerConfig,
 } from "@sealant/runtime-client/effect";
@@ -73,18 +77,23 @@ const nextTurn = Effect.promise(() => setImmediate());
 // ===================== connecting =====================
 
 /** A socket that answers every request with a health report, removed with the scope. Resolves
- * with a `Deferred` per connection, done when the client ends it. */
-const healthSocket = Effect.acquireRelease(
-  Effect.callback<{ socketPath: string; ended: Array<Deferred.Deferred<void>>; server: net.Server }>(
+ * with a `Deferred` per connection, done when the client ends it. With `holdOpen`, it never ends
+ * its side: only the client can close the connection, by destroying it. */
+const healthSocketWith = ({ holdOpen = false }: { holdOpen?: boolean } = {}) => Effect.acquireRelease(
+  Effect.callback<{
+    socketPath: string;
+    ended: Array<Deferred.Deferred<void>>;
+    server: net.Server;
+  }>(
     (resume) => {
       const socketPath = join(tmpdir(), `sealantd-effect-${process.pid}-${Date.now()}-${Math.random()}.sock`);
       const ended: Array<Deferred.Deferred<void>> = [];
-      const server = net.createServer((socket) => {
+      const server = net.createServer({ allowHalfOpen: holdOpen }, (socket) => {
         const done = Deferred.makeUnsafe<void>();
         ended.push(done);
         socket.once("end", () => {
           Deferred.doneUnsafe(done, Effect.void);
-          socket.end();
+          if (!holdOpen) socket.end();
         });
         let buffer = Buffer.alloc(0);
         socket.on("data", (chunk: Buffer) => {
@@ -118,6 +127,8 @@ const healthSocket = Effect.acquireRelease(
     }),
 );
 
+const healthSocket = healthSocketWith();
+
 /** How many connections `server` holds open now. */
 const openConnections = (server: net.Server) =>
   Effect.callback<number>((resume) => {
@@ -126,16 +137,35 @@ const openConnections = (server: net.Server) =>
 
 const missingSocket = join(tmpdir(), `sealantd-effect-missing-${process.pid}.sock`);
 
-it.effect("layer connects for its scope and closes the connection after", () =>
+it.effect("layer connects for its scope, and the connection has closed when the scope has", () =>
   Effect.gen(function* () {
     const { socketPath, ended } = yield* healthSocket;
+    const dial = vi.spyOn(net, "createConnection");
     const report = yield* Effect.gen(function* () {
       return yield* (yield* SealantRuntimeClient).health();
     }).pipe(Effect.provide(layer({ socketPath, livenessIntervalMs: Infinity })));
     assert.ok(report);
     assert.strictEqual(ended.length, 1, "one connection");
-    // Released with the layer: the client ends its side of the connection.
-    yield* Deferred.await(ended[0]!);
+    // No wait: releasing the layer waited for the socket to close, which it does only after
+    // sealantd has seen the client's end and ended its own side.
+    const socket = dial.mock.results[0]?.value as net.Socket;
+    assert.strictEqual(socket.closed, true);
+    assert.strictEqual(yield* Deferred.isDone(ended[0]!), true);
+  }),
+);
+
+it.live("a peer that holds the connection open has it destroyed, and the scope still closes", () =>
+  Effect.gen(function* () {
+    const { socketPath, ended } = yield* healthSocketWith({ holdOpen: true });
+    const dial = vi.spyOn(net, "createConnection");
+    yield* Effect.gen(function* () {
+      yield* (yield* SealantRuntimeClient).health();
+    }).pipe(Effect.provide(layer({ socketPath, livenessIntervalMs: Infinity })));
+    // Ended, but the peer never answered with its own end: the client destroyed the socket.
+    const socket = dial.mock.results[0]?.value as net.Socket;
+    assert.strictEqual(socket.destroyed, true);
+    assert.strictEqual(socket.closed, true);
+    assert.strictEqual(yield* Deferred.isDone(ended[0]!), true);
   }),
 );
 
@@ -360,6 +390,87 @@ it.effect("an attached session's channel is detached when its scope closes", () 
     assert.strictEqual(channel.isClosed, true);
     assert.strictEqual(yield* detachedChannel, "ch_1");
   }).pipe(Effect.provide(layerTest)),
+);
+
+const processAttached: TestOutcome = {
+  outcome: {
+    case: "ok",
+    value: {
+      result: {
+        case: "processAttached",
+        value: { processId: "proc_1", channelId: "ch_1", stderrChannelId: "ch_2" },
+      },
+    },
+  },
+};
+
+it.effect("an attached exec's stderr channel closes with its scope even when closing stdout throws", () =>
+  Effect.gen(function* () {
+    const runtime = yield* SealantRuntimeClient;
+    const sealantd = yield* SealantRuntimeTest;
+    yield* sealantd.answer("exec", processAttached);
+    const broken = new Error("stdout would not close");
+    let stderr: Channel | undefined;
+    const exit = yield* Effect.exit(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const attachment = yield* runtime.execAttached({ executable: "/bin/cat", separateStderr: true });
+          stderr = attachment.stderrChannel;
+          vi.spyOn(attachment.channel, "destroy").mockImplementation(() => {
+            throw broken;
+          });
+        }),
+      ),
+    );
+    assert.strictEqual(stderr?.isClosed, true);
+    // Still reported: the scope's close fails with stdout's error.
+    assert.ok(Exit.isFailure(exit));
+    if (Exit.isFailure(exit)) assert.strictEqual(Cause.squash(exit.cause), broken);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+/** What the logger the late-release test installs has seen. */
+const warnings: Array<Logger.Options<unknown>> = [];
+
+it.effect("a late channel that will not close is logged as a warning, not an unhandled rejection", () =>
+  Effect.gen(function* () {
+    const unhandled: Array<unknown> = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    yield* Effect.addFinalizer(() => Effect.sync(() => process.off("unhandledRejection", onUnhandled)));
+
+    // A client whose attach answers only after the fiber gave up on it, with a channel that throws
+    // when it is closed.
+    const broken = new Error("the channel would not close");
+    let answer!: (attachment: unknown) => void;
+    const answered = new Promise((resolve) => (answer = resolve));
+    const client = { attachSession: () => answered } as unknown as SealantClient;
+    const runtime = Context.get(fromClient(client), SealantRuntimeClient);
+
+    const attach = yield* Effect.forkChild(Effect.scoped(runtime.attachSession("sess_1")), {
+      startImmediately: true,
+    });
+    yield* Fiber.interrupt(attach);
+    answer({
+      channel: {
+        destroy: () => {
+          throw broken;
+        },
+      },
+    });
+
+    for (let turns = 0; warnings.length === 0; turns++) {
+      assert.ok(turns < 100, "the failed release was logged");
+      yield* nextTurn;
+    }
+    const warning = warnings[0]!;
+    assert.strictEqual(warning.logLevel, "Warn");
+    assert.include(String((warning.message as Array<unknown>)[0]), "could not release");
+    assert.strictEqual(Cause.squash(warning.cause), broken);
+    // A turn more for a rejection to be reported, were there one.
+    yield* nextTurn;
+    assert.deepStrictEqual(unhandled, []);
+  }).pipe(Effect.provide(Logger.layer([Logger.make((options) => warnings.push(options))])), Effect.scoped),
 );
 
 // ===================== errors =====================

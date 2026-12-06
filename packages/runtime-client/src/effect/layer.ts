@@ -83,12 +83,14 @@ const send = <A>(f: (options: RequestOptions) => Promise<A>): Effect.Effect<A, R
  * Start `start` and wait for it while the fiber may be interrupted; `release` what it acquired when
  * the scope closes. Interrupting the wait aborts `start`'s signal and returns at once. Should
  * `start` still produce a value, because it had one before the abort or between the abort and its
- * answer reaching the fiber, that value is released then: nothing it opens is left open.
+ * answer reaching the fiber, that value is released then: nothing it opens is left open. That
+ * release runs with the interrupted fiber's services, and a failure in it is logged there as a
+ * warning, since no scope is left to report it to.
  */
 const acquireAborting = <A, E>(
   start: (signal: AbortSignal) => Promise<A>,
   onError: (cause: unknown) => E,
-  release: (value: A) => void,
+  release: (value: A) => Effect.Effect<void>,
 ): Effect.Effect<A, E, Scope.Scope> =>
   Effect.uninterruptibleMask((restore) =>
     Effect.suspend(() => {
@@ -102,23 +104,48 @@ const acquireAborting = <A, E>(
       }
       return restore(Effect.tryPromise({ try: () => started, catch: onError })).pipe(
         Effect.onInterrupt(() =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
+            const context = yield* Effect.context<never>();
             controller.abort();
-            // A throwing release must not become an unhandled rejection.
             started.then(
               (value) => {
+                // Neither a failing release nor a broken logger may become an unhandled rejection.
                 try {
-                  release(value);
+                  Effect.runForkWith(context)(
+                    release(value).pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning(
+                          "sealantd runtime client: could not release what an interrupted request opened",
+                          cause,
+                        ),
+                      ),
+                    ),
+                  );
                 } catch {}
               },
               () => {},
             );
           }),
         ),
-        Effect.tap((value) => Effect.addFinalizer(() => Effect.sync(() => release(value)))),
+        Effect.tap((value) => Effect.addFinalizer(() => release(value))),
       );
     }),
   );
+
+/** Destroy every channel, each whatever the others throw, then throw what they threw. */
+const destroyChannels = (channels: ReadonlyArray<Channel | undefined>): Effect.Effect<void> =>
+  Effect.sync(() => {
+    const errors: Array<unknown> = [];
+    for (const channel of channels) {
+      try {
+        channel?.destroy();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "could not destroy the channels");
+  });
 
 /** {@link send} for a channel opener: the channels close when the scope does, and a channel that
  * opens as the fiber is interrupted is closed at once. */
@@ -130,10 +157,7 @@ const open = <A extends { readonly channel: Channel; readonly stderrChannel?: Ch
     // `send`.
     (signal) => f({ signal, trace: effectTraceContext() ?? null }),
     requestError,
-    ({ channel, stderrChannel }) => {
-      channel.destroy();
-      stderrChannel?.destroy();
-    },
+    ({ channel, stderrChannel }) => destroyChannels([channel, stderrChannel]),
   );
 
 // ===================== the services over a client =====================
@@ -347,7 +371,9 @@ const isDialError = (cause: unknown): boolean =>
 
 /**
  * Connect to sealantd, trying up to `retries` times `delayMs` apart while its socket cannot be
- * reached, and close the connection when the scope closes. Options out of range, and `retries` of
+ * reached, and close the connection when the scope closes: the scope finishes closing once the
+ * socket has closed, or once a peer that held it open has had it destroyed
+ * ({@link SealantClient.closeAndWait}). Options out of range, and `retries` of
  * 0 or below, fail at once, before any socket opens. Interrupting it stops at once, between tries or during one; a
  * connection made as it is interrupted is closed. The client takes {@link effectTraceContext} as
  * its `traceContext` unless the options name another.
@@ -383,7 +409,8 @@ export const connect: (
           : `could not start a client for sealantd at ${socketPath}: ${messageOf(cause)}`,
         cause,
       }),
-    (client) => client.close(),
+    // The scope closes once the socket has, or once a peer that holds it open has had it destroyed.
+    (client) => Effect.promise(() => client.closeAndWait()),
   );
   const client = yield* attempt.pipe(
     Effect.retry({
