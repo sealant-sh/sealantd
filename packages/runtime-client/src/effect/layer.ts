@@ -338,8 +338,8 @@ const isDialError = (cause: unknown): boolean =>
 
 /**
  * Connect to sealantd, trying up to `retries` times `delayMs` apart while its socket cannot be
- * reached, and close the connection when the scope closes. Options out of range fail at once,
- * before any socket opens. Interrupting it stops at once, between tries or during one; a
+ * reached, and close the connection when the scope closes. Options out of range, and `retries` of
+ * 0 or below, fail at once, before any socket opens. Interrupting it stops at once, between tries or during one; a
  * connection made as it is interrupted is closed. The client takes {@link effectTraceContext} as
  * its `traceContext` unless the options name another.
  */
@@ -351,6 +351,14 @@ export const connect: (
   Scope.Scope
 > = Effect.fn("SealantRuntimeClient.connect")(function* (options: ConnectOptions) {
   const { socketPath, retries = 100, delayMs = 20, ...clientOptions } = options;
+  // `retries` counts every try, the first included, as in `SealantClient.connect`: none at all
+  // (0, below, or NaN) makes no try.
+  if (!(retries > 0)) {
+    return yield* new SealantClientError({
+      message: `could not connect to sealantd at ${socketPath}: retries is ${retries}, so it made no try`,
+      cause: undefined,
+    });
+  }
   const attempt: Effect.Effect<SealantClient, SealantClientError, Scope.Scope> = acquireAborting(
     (signal) =>
       SealantClient.connect(socketPath, {
