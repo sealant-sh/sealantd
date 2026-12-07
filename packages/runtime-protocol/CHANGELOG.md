@@ -1,5 +1,504 @@
 # @sealant/runtime-protocol
 
+## 0.21.0
+
+### Minor Changes
+
+- cf8ca02: A workspace boot is now one trace. A container boot records `sealantd.boot` from the process's start, as a child of `SEALANT_TRACEPARENT` when set. A host-vm boot records the runner's `sealantd.vm.launch` and the guest's `sealantd.vm.boot`, under the `telemetry.traceparent` staged in `boot-env.json`. Each stage is a child span carrying `sealant.boot.stage`: provisioning (`clone`, `mount` or `restore`), `healthy`, `control_ready` and `harness_started`, plus the guest's `disk_layout` and `boot_config`. An error during the boot is linked to its trace. The VM runner and the egress proxy export too, under the plain `SENTRY_*` variables. The runner passes the guest its DSN, environment and release, from the staged `telemetry` or its own environment.
+- 32e8654: A control request can now carry the caller's W3C trace context, so the daemon's work on it shows up in the caller's trace. `ControlRequest` has an optional `trace` field (`TraceContext { traceparent, tracestate }`, field 4). A daemon from before this ignores the field, and a request without it works as before.
+
+  `SealantClient.connect`, `fromStream` and `spawn` take a `traceContext` hook. The client calls it as each request starts and sends what it returns. `request(command, { trace })` sets the context for one request, as a `traceparent` string or `{ traceparent, tracestate }`. A malformed context, or a hook that throws, leaves the request untraced and still sends it. Effect callers can pass `effectTraceContext` from the new `@sealant/runtime-client/effect` entry point. It reads the calling fiber's current span, so `Effect.tryPromise(() => client.exec(...))` inside `Effect.withSpan` sends that span as the parent. `effect` is an optional peer dependency, needed only for that entry point.
+
+- b1ac03c: sealantd can send its traces and errors to Sentry. Set `SEALANT_SENTRY_DSN` on the daemon, and optionally `SEALANT_SENTRY_ENVIRONMENT`, `SEALANT_SENTRY_RELEASE` and `SEALANT_SENTRY_TRACES_SAMPLE_RATE`. `SEALANT_OTEL_EXPORTER_OTLP_ENDPOINT` and `SEALANT_OTEL_EXPORTER_OTLP_HEADERS` send spans to another collector. Without them nothing is exported and no network call is made. The names carry a `SEALANT_` prefix so that a workspace image's own `SENTRY_DSN` stays the user's, and boot keeps them out of the harness's environment.
+
+  Each control request becomes a `sealantd.control.<method>` span, a child of the caller's trace when the request carries `trace`, and exec, session open and attach get child spans for their stages. Spans name the method, request id and error code, never arguments, environment or output. A request that fails with an internal error is reported to Sentry once. Every string in a report is masked with the daemon's secrets and loses URL credentials and query strings. `--log-level` now filters stderr only, so `off` still exports.
+
+- add1ef8: Telemetry events are no longer lost without a word, and a request no longer waits forever.
+
+  - **Spooled events after a restart.** With `--spool-dir`, what an earlier run spooled and no client
+    received used to be replayed at boot, before any client could connect, and then deleted. sealantd
+    now keeps it until a client asks: `client.replaySpooledEvents()` (`events.replaySpooled`) sends it
+    to that connection through `events()` and resolves with how many were sent. It goes to one
+    connection, once; a connection that closes partway hands it back for the next ask. The events
+    carry the earlier run's `runtimeId`. Capability: `events.spool-replay.v1`.
+  - **A connection that falls behind is told.** It used to miss events with nothing on the wire to
+    say so. It now gets a `ServerMessage.eventsLagged` notice (`missed`, `afterSequence`), followed by
+    the critical events among the missed ones (`process.exited`, state changes) from the last 1,024
+    sealantd keeps, and `resentAllCritical` says whether that was all of them. Older clients ignore
+    the notice. Capability: `events.lagged.v1`.
+  - **The client's event queue is bounded.** `events()` holds at most `maxQueuedEvents` unread events
+    (default 8,192) and drops the newest past that. Where events were dropped, or sealantd could not
+    re-send every missed critical event, the iterator throws `EventsLaggedError` once everything
+    before the gap is read; call `events()` again to read on. `onEventsLagged` sees every notice.
+  - **Requests time out.** Every request rejects with `RequestTimeoutError` after
+    `requestTimeoutMs` (default 10 minutes; `Infinity` to wait as long as the connection lives).
+    `request(command, { timeoutMs, signal })` sets the timeout for one request and takes an
+    `AbortSignal`.
+  - **Breaking: window credits are gone from `Channel`.** `windowUpdate()` and `awaitWindow()` are
+    removed, with `ChannelTransport.sendWindowUpdate`: sealantd never sent credits and ignored the
+    ones it got, so `awaitWindow()` could only wait forever. Flow control is unchanged: `write()`
+    returns `false` when the connection is full and `drained()` says when to go on.
+
+- 1c767a3: A forward can hold back what it reads instead of buffering it without bound.
+  `openForwardConnection(stream, { host, port, protocol, executionId?, highWaterMarkBytes })` opens
+  one forward on a connection that carries nothing else, and owns that connection from then on:
+
+  - It pauses reading the connection while the forward holds more than `highWaterMarkBytes` unread
+    bytes, and resumes once the consumer reads them back under. sealantd then stops reading the
+    forward's target, so a slow consumer holds back a fast producer. Each payload it holds is its own
+    copy, so the bytes held are the bytes counted.
+  - `channel.destroy()` closes the connection, also while it is paused, and sealantd reaps the
+    forward when the connection closes. The target's `End` ends the connection once queued writes
+    have flushed.
+  - It rejects when the forward does not open, when the connection closes first, or when more than
+    the mark arrives before sealantd confirms the forward. It never resolves with a channel that
+    lost bytes.
+  - The mark must be a positive integer; anything else is a `RangeError` before the connection is
+    touched.
+
+  `OpenForwardArgs.dedicated` (field 5) tells sealantd that the connection carries only this forward,
+  so it sends that connection no events. `openForwardConnection` sets it. A daemon that predates the
+  field keeps sending events, which the connection drops.
+
+  `Channel.write()` returns the connection's `write()` result (`false` once its outbound buffer is
+  full), and `Channel.drained()` resolves when that buffer drains. `drained()` rejects once the
+  connection can take no more writes: after a write error, a close, or `close()`. `Channel.destroy()`
+  also drops inbound bytes still queued on a channel the daemon already closed. The multiplexed
+  `SealantClient` keeps reading as before.
+
+  Breaking: `SealantClient.openForward` takes one object, `{ host, port, protocol, executionId? }`,
+  in place of positional arguments. `ChannelTransport` gains `drained` and `inboundQueued`, and its
+  `sendData` returns the `write()` result.
+
+- 0a46de1: A forward can be bound to a session. `openForward` and `openForwardConnection` take
+  `ownerSessionId` (`OpenForwardArgs.owner_session_id`, field 6): the forward opens only once the
+  session's processes, and no other process, hold the far end of the connection sealantd made, and
+  its result echoes the session in `boundSessionId` (`ForwardOpened.bound_session_id`, field 2).
+
+  A holder belongs to the session when it shares the leader's Linux session id, or when it runs as
+  the leader's user and group and the first `SEALANT_SESSION_MARKER` entry of its environment is the
+  session's marker. The marker is a secret sealantd mints per session, never the session id. Every
+  session leader carries it, and so does an `exec` that names a running session and runs as that
+  session's user and group; any other `exec` has the variable removed. A server that called
+  `setsid` or double-forked still counts this way. sealantd reads each process through one handle on
+  its `/proc/<pid>` directory, so a reused pid reads as gone, and reads another user's fds and
+  environment with that user's filesystem ids, so it needs no `CAP_SYS_PTRACE`. The whole check,
+  scans included, runs off the async runtime within the dial's 5 s deadline. No byte crosses before
+  the check passes. A bound forward ends when the session's leader exits, as soon as the leader is
+  reaped, with one `End` whose error is `owner-exited`.
+
+  A refusal carries `detail.reason`, which the package exports as `FORWARD_BINDING_REFUSALS`:
+  `owner-exited` (`session-not-found`: the session is not running), `peer-mismatch`
+  (`policy-denied`: a process outside the session holds the connection), or `binding-unverifiable`
+  (`policy-denied`: no holder could be found and checked in time, such as a server that never
+  accepts, or a holder whose membership could not be read). A bound forward is TCP to a loopback
+  address only (`invalid-argument` otherwise, checked before the session is looked up). `supports`
+  names `forward.owner`; a daemon without it ignores the field and opens the forward unbound, so a
+  caller checks the echo.
+
+  What the binding does not prove: a process of the session's own user can copy the marker into its
+  environment, a long-lived server the session started (a `tmux` server) passes the marker to what
+  it starts later from any session, and a holder of another uid than the listener's is not looked
+  for. A process whose fds cannot be read, such as a non-dumpable `ssh-agent`, does not stop a
+  member's holding from proving the binding. A cgroup per session would prove membership without
+  the marker; that is a follow-up.
+
+- 54c6e6c: A TCP forward that cannot connect says why. Its `internal-error` keeps its code and message and
+  gains `detail.reason`: `connection-refused` (nothing listens on that address and port),
+  `name-unresolved` (the host did not resolve, or not in time), `network-unreachable`, or
+  `dial-timeout`. A failure outside those kinds carries no reason. The reason comes from where and
+  how the connect failed, never from the error's text, and across a host's addresses it is the most
+  telling one: a refusal, then a timeout, then unreachable. The package exports the reasons as
+  `FORWARD_CONNECT_REASONS` and the `ForwardConnectReason` type, so a caller imports them rather than
+  retyping them.
+
+  A connect, name resolution included, gives up after 5 seconds instead of the kernel's own timeout.
+  A host's addresses are tried in turn, each starting 250 ms after the one before or as soon as it
+  fails, so one that does not answer leaves time for the others. sealantd runs a forward's open
+  beside the connection's reader, so a slow dial no longer holds up the connection's other requests
+  and channels, and closing the connection drops the dial and its socket at once.
+
+- cb6b9b7: Forwards whose target closes first no longer leak, a spooled backlog drains to a slow consumer in
+  order, an attached exec that pauses its input is no longer killed, and an attached exec can keep
+  stderr apart from stdout.
+
+  - **Finished forwards are let go.** When a forward's target closes its side first, sealantd now
+    ends the forward by itself: it sends the `End`, writes what the client had already sent, and
+    closes the socket. Before, it kept the socket until the client called `closeForward` or the
+    connection closed, so a long-lived connection forwarding many short requests ran sealantd out of
+    file descriptors. The client also closes a forward sealantd ended, so an older sealantd frees it
+    too.
+  - **Live events come after a claim's backlog.** Events broadcast while `claimSpooledEvents` or
+    `replaySpooledEvents` is still sending the backlog now arrive after it, in sequence order.
+    Before, they could overtake older replayed events, and a consumer saw a gap that was not there.
+    A critical event published while sealantd's event queue is full now waits behind the events
+    queued before it. Before, it was sent ahead of them, so a live ack could cover events that had
+    not been sent yet.
+  - **A large backlog reaches a slow reader.** While a claim or replay waits for its answer, the
+    client pauses the connection once half of `maxQueuedEvents` (or `maxQueuedEventBytes`) is
+    unread, and resumes once the reader catches up. A backlog larger than the queue now arrives
+    whole instead of overflowing into an `EventsLaggedError`. The client still reads on while any
+    other request waits for its answer, so an ack awaited mid-backlog is answered. If nobody takes
+    an event for 30 seconds, it reads on as before.
+  - **Paused stdin no longer kills the process.** sealantd paces an attached exec's stdin with
+    credits: it grants 1 MiB, and grants more as the process reads. On such a channel `write()`
+    returns `false` past the credits and `drained()` resolves once more are granted. A process that
+    leaves its input unread for as long as it likes (`sleep 60; cat`, a restore building an index)
+    now keeps running, and the connection's other channels and requests keep flowing. Before, it
+    was killed after 10 seconds. The channel switches to credits by itself. A client that ignores
+    credits still meets the 10-second stall. Capability: `exec.attach-stdin-window.v1`
+    (`EXEC_ATTACH_STDIN_WINDOW_CAPABILITY`).
+  - **Separate stderr.** `execAttached({ separateStderr: true })` streams stderr on a read-only
+    `stderrChannel` of its own. That channel ends before `channel`, whose `End` carries the exit.
+    Without the option, stdout and stderr share one channel as before. Capability:
+    `exec.attach-stderr.v1` (`EXEC_ATTACH_STDERR_CAPABILITY`); `ProcessAttached.stderrChannelId` on
+    the wire.
+
+- 91067eb: A slow reader no longer gets its channel killed, a connection can stop receiving events, and
+  attached execs, SFTP and spool claims clean up after themselves.
+
+  - **Output paced by the reader.** A channel opened with an output window lets sealantd send only
+    that many bytes ahead of its reader, and the channel grants them back as it is read. Set
+    `outputWindowBytes` on the client (every output channel opens with it) or on `execAttached`,
+    `attachSession`, `openForward` or `openSftp` for one channel. A slow reader then holds back only
+    its own channel. It never overflows, and the connection's other channels, events and requests
+    keep flowing. Before, sealantd sent at full speed, and a reader more than 64 MiB behind (a slow
+    SSH download, a big `cat`) had its channel fail with `ChannelOverflowError`. On a session,
+    only that subscription waits; the session and its journal never do. Without a window, or on a
+    daemon without the capability, nothing changes. Capability: `channel.output-window.v1`
+    (`CHANNEL_OUTPUT_WINDOW_CAPABILITY`); `outputWindowBytes` on the wire.
+  - **Mute a connection's events.** `client.muteEvents()`, or `muteEvents: true` when creating the
+    client, stops sealantd sending events to that connection for as long as it lives. The client
+    drops anything still in flight. Use it on a connection that only carries requests and channels,
+    such as an SSH gateway, so it stops receiving and decoding every event. A connection that claimed
+    or replayed the spool reads its events and is refused. Capability: `events.mute.v1`
+    (`EVENTS_MUTE_CAPABILITY`); `events.mute` on the wire.
+  - **Full event queues cost less.** When the event queue is already full, the client drops an event
+    without encoding it first.
+  - **Attached execs let go of their channels.** When an attached exec with `stdin` exits on its
+    own, sealantd now forgets its channel at once. Before, it kept the stdin feeder, the channel and
+    its closer until the connection closed.
+  - **SFTP keeps its last reply.** sealantd now sends everything the `sftp-server` wrote before
+    exiting before it ends the channel. Before, the last reply of a transfer could be cut off.
+  - **The spool can be claimed again after a read error.** If the spool could not be read when a
+    claim began, the next claim was refused for the rest of the daemon's life. It now succeeds once
+    the spool can be read again.
+  - **An exec's `End` is not lost.** If the client's queue was still full when an attached exec's
+    output stopped draining, sealantd dropped the channel's `End`, and a client that read again
+    waited forever. It now sends the `End` once there is room, for up to 30 seconds, and the process
+    is still cleaned up on time.
+  - **A busy exec no longer holds up its connection.** An exec writing output as fast as it can
+    could delay its own connection's other answers by hundreds of milliseconds. Its capture now lets
+    the connection's other work run after each chunk.
+
+- 4dfe04f: `exec` and `openSession` take a secret env: variables for the process they start and no other.
+  The wire field is `ExecArgs.secret_env` (field 14) and `OpenSessionArgs.secret_env` (field 11), a
+  list of `SecretEnvVar { key, value }`. The client's `exec`, `execAttached` and `openSession` take
+  it as `secretEnv`.
+
+  The process gets each value exactly as sent, set over its `env`. sealantd masks the value in
+  everything it records of that process: stdout and stderr, a session's journal and input, the
+  events and the spool. The patterns are the process's own, so another process that prints the
+  same value is recorded as it wrote it. The exec-attach channel is a live forward that is never
+  recorded, and it carries the value as the process wrote it.
+
+  sealantd refuses a secret env with `invalid-argument`, and starts nothing, when an entry breaks a
+  rule. The error names the entry's index and the rule, never its name or value. Names follow
+  `[A-Za-z_][A-Za-z0-9_]*` and are at most 128 bytes. Values are 6 to 4096 bytes and hold no NUL. A
+  value that is part of `***REDACTED***`, starts with the marker's end or ends with its start is
+  refused, since a masked span beside it could complete it. A map holds at most 128 entries and
+  32 KiB. A duplicate name, a name also in `env`, a `SEALANT_` name, an identity name (`HOME`,
+  `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `XDG_RUNTIME_DIR`, `PATH`, `TERM`), or a proxy variable
+  sealantd sets (`HTTP_PROXY`, `HTTPS_PROXY`, in any case) is refused rather than replaced.
+
+  `supports` names `process.secret-env.v1`. A daemon without it ignores the field, so the client
+  asks the daemon on the same connection first and throws, sending nothing, when the daemon does not
+  name it. `request()` applies the same check to any `exec` or `openSession` that carries
+  `secretEnv`, and sends the command as it was when called. A call without `secretEnv` is sent at
+  once, as before. The package exports the name as `SECRET_ENV_CAPABILITY`.
+
+- f2c8f66: `sealantd --vm` runs the daemon as PID 1 of a workspace microVM (the `host-vm` runtime). It
+  mounts the guest's two disks: an overlay root over the read-only base disk, with the workspace,
+  `/home` and `/var/lib/docker` on the data disk directly, and adds `/dev/shm` and the
+  `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` links. It opens one connection to the
+  runner on vsock port 1026 and keeps it for as long as it runs. The boot configuration comes in
+  on it, and a `{"version":1,"type":"shutdown"}` frame on it (or the power button) starts the
+  same graceful shutdown as `SIGTERM`. It serves the control protocol on vsock port 1024 to the
+  host (CID 2) only. On its way out it syncs the data disk, then on the same connection sends
+  `{"version":1,"type":"exit","exitCode":…,"synced":…}`. It waits for
+  `{"version":1,"type":"exitAck","accepted":true}` before it powers off. `synced` is true only when
+  the data disk's `syncfs` completed. The mode comes from `sealantd.mode=normal|recover` on the
+  kernel command line, or `--vm-mode`. A normal boot also configures `lo` and `eth0`, writes a
+  combined CA bundle (`/etc/ssl/certs/sealant-ca-bundle.pem`, exported as `SSL_CERT_FILE`,
+  `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`) and fills a missing or empty `/etc/hosts`. It
+  also forwards `MEND_SESSION_ENDPOINT` on loopback to vsock port 1027 and starts the guest
+  `dockerd` when asked, plus `nix-daemon` on a Nix image. The final flush stops the guest
+  `dockerd`'s containers twice and stops `dockerd` only after the second time, so a workspace
+  running Docker still ends with a complete flush. The image's `PATH` is set on the daemon itself,
+  so the capture's `git` and the dotfiles' `chezmoi` are found. When the guest is idle, it drops
+  clean page cache and trims the data disk. A recovery boot runs on the clean, read-only base disk
+  with only the workspace and `/home`. It writes nothing to the base disk (session journals go to
+  `/run/sealant/session-journals`) and starts no `dockerd`, dotfiles, harness or session forwarder.
+
+  A recovery boot (`sealantd boot --recovery` as well as `--vm` in recover mode) now answers only
+  `runtime.health`, `runtime.getCapabilities`, `getRuntimeMetrics`, `listProcesses`,
+  `capture.status`, `lease.epoch`, `capture.flush` of kind `final` and `runtime.gracefulShutdown`.
+  Every other command, including a suspend flush, `runtime.kill` and `signalProcess`, is refused
+  with `policy-denied`.
+
+  `SEALANT_CAPTURE_DIAL` sends capture traffic through a local relay instead of TCP:
+  `unix:/run/sealant/capture.sock` on the `docker` runtime, or `vsock:2:1025` (the default
+  under `--vm`). Each request keeps its URL's path, query and `Host` header (`Host: garage:3900`),
+  so presigned object URLs still verify. Plain HTTP to the relay needs no
+  `SEALANT_CAPTURE_ALLOW_PLAINTEXT`. Unset, or `tcp`, capture traffic is dialled as before.
+
+### Patch Changes
+
+- 08a9aaf: Capture and restore now exclude Antigravity (`agy`) credentials (`.gemini/antigravity-cli/antigravity-oauth-token`, `.gemini/antigravity-acp/antigravity-oauth-token`, `.gemini/config/mcp_config.json`, logs and crash dumps) and machine-local state (`builtin/`, `updater/`, `presence/`, `installation_id`, `last_check.timestamp`, `cli.log`, `.cache/antigravity/`, and SQLite `*-shm` files), while preserving conversation databases, WALs, brain artifacts and settings across stop and resume.
+- 4b1a5b8: Two log lines no longer print values that can hold a credential. The VM runner's `boot config loaded` line names the image's `Env` variables without their values and gives the image entrypoint and command as argument counts, and a refused container stop during final capture logs the Docker daemon's status without its response body.
+- 9289888: A capture-store boot no longer fails when one `plan.get` hangs and then drops. Each boot
+  `plan.get` now has its own time limit (10 s, then 15 s, then 20 s for every later attempt) instead
+  of the channel's 60 s, and the boot always makes at least three attempts before its 20 s budget
+  can end the retries. When every call hangs, the boot gives up 45.75 s after the first attempt
+  began, with `capture plan.get failed after 3 attempts over 45.8 s: <last error>`. Before, one call
+  that hung for 30 s spent the whole budget and the session failed to start.
+
+  The boot's reads from the object store (the head manifest, packs, dir packs and plan sources) are
+  now asked again after a dropped connection, a reset, a timeout or a 5xx: four attempts at most,
+  0.25 s, 0.5 s and 1 s apart, each reading the whole object again from its first byte. A 403 or a
+  404 still fails at once. When every attempt fails, the error reads
+  `gave up after 4 attempts over <time> s: <last error>`.
+
+- 53e8687: `FrameDecoder` holds at most one partial frame between reads, in a buffer of its own. Before, the
+  bytes it kept for the next read were a view of the read they arrived in, or of that read joined
+  with the earlier leftover, so it kept the whole buffer alive: about two frames (131 KB with 64 KiB
+  frames) where the leftover was 100 bytes. A read it uses up whole now leaves nothing behind. It
+  also finishes a held frame with only the bytes it still needs and decodes the rest of the read in
+  place, instead of copying the leftover and the whole read into one buffer. Decoded messages and
+  the wire format are unchanged.
+- 709ff8a: Fix musl DNS resolution failures for A-only hosts (such as `sentry.mend.run`) behind DNS forwarders that return `NXDOMAIN` instead of `NOERROR` NODATA for `AAAA` queries (Docker Desktop, OrbStack, rootless DinD):
+
+  - `sealant-egress-proxy` now checks the sibling address record (`A` / `AAAA`) before forwarding `NXDOMAIN`, replying `NOERROR` (empty) when the host exists for the other address family so musl binaries inside `host-vm` and proxy-backed workspaces resolve normally.
+  - `sealant-observability` now uses a `ureq` resolver that falls back to a direct UDP `A` lookup against `/etc/resolv.conf` when `DefaultResolver` fails, fixing OTLP trace export and Sentry error reporting in statically linked musl `sealantd` builds even in non-proxied Docker containers.
+
+- 14491ec: Three sealantd fixes.
+
+  - **An exec ends when its process does.** A command that started something in the background
+    (`sleep 10 &`, a dev server) left that process holding its stdout and stderr, and sealantd waited
+    for them to close: no `processExited`, no end on an attached channel, and the process slot stayed
+    taken until the background process died. Once the command exits, sealantd now reads its output
+    only while bytes keep coming, then stops after 500 ms of quiet (at most 5 s in all). The
+    background process keeps running; what it writes after that point is not recorded.
+  - **File changes name an execution only while it runs alone.** sealantd used to stamp a file change
+    with the execution that started last, even one whose exec was refused, so a second exec or shell
+    took the credit for a run's edits. A change now names an execution only when exactly one exec,
+    session or started execution is running. An exec or session counts from just before its process
+    starts until 250 ms after it ends, for writes the watcher sees late. While two or more run, it names none and its `confidence` is
+    `unknown`.
+  - **A control connection no longer loses its framing.** Reading a frame could be interrupted
+    partway by other work on the connection, and the rest of the frame was then read as a new length.
+    Frames now survive the interruption whole.
+
+- 892e80c: An attached exec opened with an output window no longer loses the end of its output when the
+  reader pauses after the process exits. sealantd used to give the reader 5 s after the exit, then
+  dropped what was left (up to a pipe's worth per stream) and ended the channel with "the client took
+  none of the output after the process exited" and exit code 1, though the command succeeded. A
+  `cat big.log | less` over SSH paused near the end, or a large output over a slow link, hit it. Now
+  sealantd waits for the reader for as long as the channel and its connection live.
+
+  `execAttached()` channels closed by the caller before their `End` (`destroy()`, an overflow, or
+  stopping iteration) now lift their output window, so sealantd sends the rest at once and the client
+  drops it, rather than sealantd waiting on a reader that is gone. A `killProcess` of an exec that has
+  already exited now succeeds and stops sealantd waiting for its reader; other signals to it are
+  answered with `process-not-found`.
+
+  A session opened with `paceOutput` now belongs to the connection that opened it: sealantd closes it
+  when that connection ends, so an SSH gateway that crashes or loses its connection leaves no shell
+  running. Sessions opened without it outlive every connection, as before.
+
+  Smaller fixes:
+
+  - A replay attachment to a finished session now ends with an `End` carrying an error when sealantd
+    drops that session's journal (it was closed, or evicted past the 128 kept), instead of leaving the
+    client waiting.
+  - An SFTP channel or a session attachment that ends by itself is now forgotten by sealantd at once,
+    without a `closeSftp` or `detachSession`.
+  - A call with `secretEnv` asks the daemon's capabilities once per client, not on every call.
+  - sealantd's frame reader treats a connection that ends after one to three bytes of a frame's length
+    as cut off, not as a clean close.
+
+- af2c3a1: sealantd sends `ForwardOpened` before any of the forward's data. A forward to a server that sends
+  as soon as it accepts (a stream, a log tail) could put the server's first bytes on the connection
+  ahead of the answer, and a dedicated forward's client refuses more than its mark of those (256 KiB
+  in sealant's `/forward/v2`). On a busy workspace the open then failed with the connection torn
+  down, and a retry usually worked. Now sealantd reads nothing from the target until the answer is
+  queued, so the server's bytes wait in its own socket meanwhile. A forward whose answer never goes
+  out, because its client left, closes its socket without sending anything. The wire format is
+  unchanged.
+- 9d14c50: A consumer that stores events can keep sealantd from deleting them until they are stored, a booted
+  workspace spools by default, and session output names its journal record.
+
+  - **Live acknowledgement.** `claimSpooledEvents({ liveAck: true })` makes the connection a live
+    sink: each live event sealantd sends it stays spooled until `ackLiveEvents(sequence)` says every
+    live event up to that sequence is stored. Events it never acknowledged before its connection
+    closed go to the next claim, so a consumer that restarts mid-stream loses nothing. Where the
+    connection lost events since its last ack (an `EventsLaggedError`), the ack says so and sealantd
+    keeps them all for the next claim. The spool's size limit still bounds the disk. Capability:
+    `events.live-ack.v1` (`LIVE_ACK_CAPABILITY`).
+  - **Spool by default.** `sealantd boot` now spools events to `SEALANT_SPOOL_DIR`, else beside the
+    session journals (`/var/lib/sealantd/spool` for root); `SEALANT_SPOOL_DIR=off` turns it off.
+    `events.spool-replay.v1`, `events.spool-ack.v1` and `events.live-ack.v1` are named only while
+    the daemon spools.
+  - **A claim at boot sees the backlog.** sealantd reads what an earlier run spooled before it
+    accepts connections, so a claim made the moment it starts gets it, and a later one is not left
+    waiting on it.
+  - **Journal sequence on session output.** A session's output `ioChunk` carries `journalSequence`,
+    the sequence `readSessionOutput` and attach frames give the same bytes.
+  - **File changes.** After a watcher overflow, sealantd reports only changes no event reported, so
+    an edit is no longer reported again under the execution running at the rescan. A standby
+    workspace's file watching starts once its working directory is bound.
+
+- 27f5292: On Apple Silicon (`--vmm-backend mac-vmd`), the VM runner's log now says why a workspace failed to boot. It logs the guest's kernel and `sealantd` console at `info`, as on Linux. `sealant-vz-worker` now reports a failed disk check, a locked data disk, a failed disk attachment and an invalid VM configuration to the runner, with the reason, before it exits; before, the runner saw only the link close. If the worker exits without reporting, the runner logs an error that names sealant-vmd's log (`~/Library/Logs/Mend/sealant-vmd-<install-id>.log`). The runner also warns when it can't reach `capture.sock` or `session.sock` for the guest.
+- cc763c2: A secret sealantd masks in recorded output stays masked however the process's writes split it.
+  Before, sealantd masked each read on its own, so a workspace secret written in two parts reached
+  the session journal, the event spool and `io.chunk` events as two raw halves. Each recorded stream
+  (exec stdout and stderr, a session's output, pipe stderr and input) now holds back a short suffix
+  that could still begin a configured secret until a later read, or the stream's end, decides it.
+  Overlapping matches are masked as one span. A PTY session also masks a multi-line secret its
+  output writes with CRLF line ends, and one its input sends with CR.
+
+  The token shapes (`ghp_…`, `sk-…`, `AKIA…`) hold nothing until a token's whole prefix has been
+  seen, so a live terminal shows every keystroke and frame at once; a token's bytes after its
+  prefix wait until it is long enough to mask or ends. The prefix stays in the record:
+  `ghp_***REDACTED***` where it was `***REDACTED***`.
+
+  An `io.chunk`'s `streamOffset` is now the raw position of the bytes it stands for, and its
+  `transform.originalByteCount` the number of those raw bytes; `byteCount` stays the recorded
+  length. A chunk can stand for raw bytes and record none, when a masked span from the chunk before
+  covers them all. Session input chunks carry offsets too, where they were all 0. Every stream's
+  held suffix is recorded before the `process.exited` that ends it, pipe-session stderr included:
+  stderr now drains after the leader's exit within the same bounds as stdout. When reading stops
+  before the writer closed (a drain cut short after the leader exits), or input is cut off (the
+  leader exits, or a write fails part way), a held suffix that could begin a secret is masked.
+  Input is recorded part by part as the leader takes it. A session refuses input once its leader
+  has exited, and a write the exit leaves blocked fails instead of waiting.
+
+- 87272fd: When `nft` refuses the VM runner's ruleset (in setup or `--self-test`) and exits before reading all of it, the runner now reports nft's own reason, such as `Operation not permitted`, not a `Broken pipe` from writing the ruleset.
+- f2cdf4e: A session that claims a standby workspace no longer fails to save. When the standby had staged a
+  capture of its own before the claim (it holds no lease, so the capture waited to be sent again) and
+  the claim's re-plan landed while that capture was being sent, the session's first capture was
+  merged into it: it named the standby's capture as its parent and carried packs under the standby's
+  key prefix, so the registrar refused it and the final flush never finished (`not saved · workspace
+kept`). A capture staged under another identity is now never merged into the session's, and it is
+  dropped once the shipper lets go of it. Removing a capture from the queue now checks that it is the
+  capture the shipper sent, so the session's capture, which takes the same chain position, is never
+  removed in its place. The log says `a capture staged under another identity is not coalesced with`
+  and `a capture staged under another identity was dropped once the shipper let go of it`.
+- 53d808b: `openSession()` takes `paceOutput`, on a daemon that names `session.pace-output.v1`
+  (`SESSION_PACE_OUTPUT_CAPABILITY`). It is for a PTY session that one reader owns, such as an SSH
+  terminal. sealantd stops reading the terminal while the slowest attachment is a bounded amount
+  behind (a quarter of a journal segment, at most 4 MiB), so the command waits in its writes, as it
+  does under sshd. Before, a reader that paused or read slower than the command wrote fell behind the
+  journal, and its attachment ended with "output attachment fell behind the retained journal". Output
+  written before the first attach waits for it. The hold lifts once every attachment has gone, or the
+  session is closed, or its leader exits. A session opened without it never waits for its readers, as
+  before. A pipe session is refused it, and an older daemon ignores it.
+- f6f4612: A capture-store boot asks `plan.get` again when the request may never have reached the registrar:
+  a connection closed, reset or refused, a name that did not resolve, a timeout, a 5xx. It waits
+  0.25 s, 0.5 s, 1 s, 2 s and then 4 s between attempts, and gives up when the next wait would take
+  it past 20 s from the first failed attempt; the error then names the attempts, the time spent and
+  the last error. Before, one dropped connection failed the session's start with
+  `capture plan.get failed: transport: io: unexpected end of file`. A refusal from the registrar
+  still fails the boot at once, and a `worktree-leased` answer waits as before.
+- b66d78a: Every release now publishes two more images beside `ghcr.io/sealant-sh/sealantd`, each for amd64 and arm64 at the same version: `ghcr.io/sealant-sh/vm-runner` (the `host-vm` runner, with Cloud Hypervisor and the guest kernel) and `ghcr.io/sealant-sh/egress-proxy` (the per-workspace egress proxy). Each `-next` build publishes them as `vm-runner-next` and `egress-proxy-next`. The npm packages publish only once all three images are tagged, and the run summary lists each image as `tag@sha256:…` to pin.
+- c985dbf: sealantd no longer sends a trace of its own for a health check, capabilities probe, metrics or capture status read, lease check or shutdown that arrives without a caller's trace, or for the egress proxy's heartbeat. With a caller's trace, each is still a span in it. A boot's setup steps and harness spawn now show inside the boot's trace instead of as separate `sealantd.process.spawn` traces, and other background work no caller or boot started sends no trace.
+- e801076: A worktree no longer stops saving after a daemon restart that came right after a capture was
+  registered. When the daemon died after the registrar accepted a capture and before it removed that
+  capture from its staging queue, the first snap after the restart could replace that capture in the
+  queue. Every later register was then refused with a wrong-parent conflict, so nothing on that
+  worktree saved again, and a second restart laid the registered head over the disk, losing the edits
+  staged since. The restart now removes from the queue a capture the registrar already holds, before
+  it snaps. The log says `a capture registered before the daemon stopped was still queued; acked`
+  when it does.
+- cc225dc: Add `runtime.syncClock` control command so `sealant-vm-runner` can step a microVM guest's wall clock back to host UTC after host sleep/wake.
+- 71b8202: The daemon's spans now read in Sentry as what they are, instead of every one showing as `default` with a blank description. Control requests are RPC server calls (`rpc.server`, `sealantd.control/<method>`); process and session spawns, journals and attaches are `subprocess.*` and `file.create` spans; egress proxy policy changes are HTTP server routes (`PUT /v1/policy`); boots are `sealantd.boot` with a `sealantd.boot.stage` per stage, and a microVM launch is `sealantd.vm`. Each span also carries the release and environment the daemon reports, and `sealant.runtime_id` (plus `sealant.workspace_id` when the launcher names one), so Sentry can filter by them. A failed process or session spawn marks its span failed. A refused request's code is recorded in its wire form (`process-not-found`) as `sealantd.error_code` and `rpc.response.status_code`.
+- f922e75: A session whose command is just ending no longer goes missing for a moment. sealantd used to take
+  the session off its running list a moment before it kept it as finished. An `attachSession`,
+  `readSessionOutput`, `resizePty` or `closeSession` made in that gap failed with
+  `SESSION_NOT_FOUND`, and a `listSessions` left the session out, though the session was there a
+  moment later with its exit code and output. Now sealantd always finds the session, as running or as
+  finished.
+- 1f23548: The daemon's spans follow the naming contract sealant and Mend share: `sealantd.<area>.<operation>` in lower snake case, op `sealantd.<area>`, and a short description of its own. Control requests are `sealantd.control.<method in snake case>` (`sealantd.control.write_stdin`, `sealantd.control.runtime_health`), described as what the method does ("write to stdin", "check runtime health"), with the wire name kept in `rpc.method` (`writeStdin`). A container boot is `sealantd.workspace.boot`, and each boot stage is named for what it does (`sealantd.boot.clone_repository`, `sealantd.boot.start_harness`, the runner's `sealantd.vm.start_vmm`), still carrying `sealant.boot.stage`. A process's user lookup is `sealantd.process.resolve_user`, a session's journal `sealantd.session.create_journal`, and attaching to its output `sealantd.session.stream_output`. The egress proxy's admin spans are named by route (`PUT /v1/policy`). Each boot stage now runs from where the stage before it ended, so a boot's stages read as one step after another instead of each starting at the boot's start. Every exported span and error now names a release: a build with no `SENTRY_RELEASE` (a local one) reports a `-dev` release (`sealantd@0.0.0-dev`). A batch of spans the collector didn't take (no answer, 429, 502, 503 or 504) is now sent again with backoff for up to a minute instead of dropped, so a network that stalls new connections for a while no longer loses a session's daemon spans; only the exporter's own thread waits, and shutdown keeps its two-second budget.
+- 45fbcd8: Spooled events are kept until a client has them, channel frames keep their sequence, and a channel
+  nobody reads no longer grows without bound.
+
+  - **Events no client took stay spooled.** sealantd used to count every event delivered once it was
+    broadcast, so events from while the control plane was away were deleted from the spool at the
+    next flush. Now an event counts only when it was broadcast while a connection that has asked for
+    the spool (`replaySpooledEvents()` or `claimSpooledEvents()`) was open; connections that only
+    watch events do not count. The rest go to the next ask (in this run too, not only after a
+    restart), and the spool's size limit still bounds the disk.
+  - **Claim and acknowledge.** `claimSpooledEvents()` sends the same events as
+    `replaySpooledEvents()` but sealantd keeps them spooled until this connection calls
+    `ackSpooledEvents()`; a connection that closes first hands them back for the next client.
+    Capability: `events.spool-ack.v1` (`SPOOL_ACK_CAPABILITY`).
+  - **Wire sequences.** `channel.frames()` yields `{ seq, data }` with the sequence sealantd stamped on
+    each frame (a session attach's journal sequence), alongside the plain byte iterator.
+    `attachSession` results carry `startSequence`, `firstAvailableSequence` and `nextSequence`, so a
+    `fromSequence` the journal had rotated past shows as a gap.
+  - **Bounded channels.** A channel holds at most `maxChannelInboundBytes` unread (default 64 MiB).
+    Past that it fails with `ChannelOverflowError`, which its reader's next `next()` throws, and the
+    client detaches or closes it on sealantd. Frames that arrive before a channel is opened are held
+    to the same bound.
+
+- afb8f83: One stalled channel or slow call no longer freezes a whole connection to sealantd, a dead
+  connection fails instead of hanging, and the client no longer keeps frames for channels it closed.
+
+  - **Slow work runs beside the connection.** sealantd used to answer writes to stdin, captures,
+    dotfiles and a graceful shutdown in the loop that reads the connection, so a process or terminal
+    that stopped taking input froze every other channel and request on it. They now run beside it.
+    Writes to one process or session keep the order they were sent in. A connection holds up to 256
+    of these at once; past that a request is answered `queue-full` at once.
+  - **A channel whose far end stops reading is closed on its own.** A forward, SFTP channel or
+    attached exec whose far end takes none of its input for 10 seconds is closed, with an `End` whose
+    `error` says why, and the rest of the connection carries on. A far end that is only slow still
+    slows the connection, as before.
+  - **Errors keep their request id.** A request whose command fails to parse is answered with its own
+    id, so the caller gets the error instead of waiting for its timeout.
+  - **Last events are sent.** Events published just before a connection closes (a process's exit)
+    are still sent on it, for up to a quarter of a second.
+  - **Dead connections end.** The secure WebSocket front end pings each connection every 20 seconds
+    and drops one that has sent nothing for 60. The client checks a connection that has been silent
+    for `livenessIntervalMs` (default 30 seconds) with a health request, and closes it when nothing
+    arrives within as long again: what waited on it fails with `ConnectionLostError`.
+  - **Closed channels are let go.** Frames that arrive for a channel the client already closed, or for
+    one sealantd opened after its request timed out, are dropped instead of held for the life of the
+    client, and sealantd is told to stop sending on it. `Channel.destroy()` on a session, forward or
+    SFTP channel now detaches or closes it on sealantd too. Frames waiting for a channel to be opened
+    are bounded in how many channels, how many bytes in all, and how long.
+  - **Unread events are bounded by bytes.** `events()` holds at most `maxQueuedEventBytes` unread
+    (default 16 MiB) as well as `maxQueuedEvents`.
+  - **An attached exec's stdin.** With `stdin: true`, `execAttached` feeds what is written on its
+    channel to the process's stdin, and `end()` closes it, on a daemon that names
+    `exec.attach-stdin.v1` (`EXEC_ATTACH_STDIN_CAPABILITY`). Otherwise the channel takes no input and
+    `write()` throws, where it used to drop the bytes.
+  - **An attached exec's exit is not held up by its reader.** A client that stops reading an attached
+    exec's output no longer keeps its exit from being reported once the process has exited.
+
+- c8f976a: A `host-vm` workspace that was hard-killed seconds after an edit, a `git commit` or a capture now recovers its saved work. A kill before Linux wrote the newest git objects back to disk leaves them as empty files, even though the edited files themselves were synced. The recovery boot's final flush then failed in `git pack-objects` (`object file … is empty`): `FINAL CAPTURE INCOMPLETE reason=snapshot-failed`, exit 75, and the edit was never recovered. The capture now removes empty loose objects before it packs a repository, and again whenever a pack fails, and records that a crash tore objects there. A file whose blob was lost is read from disk again. In a repository a crash tore, a branch or reflog entry that names what the crash lost is left out of the capture (the log names each ref), and it is packed again if its objects come back. An index naming a lost object comes back rebuilt from the files, so the restored workspace captures new work at once. A `HEAD` detached at a lost commit still fails the final flush, since nothing can stand in for it. A partial clone, or a repository with no sign of a crash, still fails on a missing object as before, rather than leave anything out. The final flush completes and restores every file of the worktree byte for byte. The git commands the capture runs now flush the loose objects, index and refs they write to disk before they return (`core.fsync`, with `core.fsyncMethod=batch`), so a capture no longer leaves empty objects in the repository. The capture's own staged packs are not fsynced yet. The log says `removed an empty loose object, which a crash left before its bytes reached the disk`.
+
+  `sealantd --vm` now names the guest `workspace` at boot and makes `/etc/hosts` resolve it, so `sudo` in a `host-vm` workspace no longer prints `sudo: unable to resolve host (none)`. An `/etc/hosts` the image or the user wrote keeps every line and gains `127.0.1.1 workspace` only when no line names the host already.
+
+  Before powering off, `sealantd --vm` now remounts the data disk read-only after syncing it, so `e2fsck -fn data.img` finds the filesystem clean with no journal to replay. A disk still in use (`EBUSY`) is logged as `still in use, left read-write for the power-off`, and the power-off goes ahead.
+
+- c56c6e8: `sudo` now works inside a `host-vm` workspace. A normal `sealantd --vm` boot leaves no-new-privileges unset, whatever the workspace source (clone, SDK capture or a per-person capture), because the guest kernel is the isolation boundary. Before, a workspace with no per-person owner map inherited the container posture, and `sudo` failed with `effective uid is not 0, is /usr/bin/sudo on a file system with the 'nosuid' option set`. A recovery boot still sets no-new-privileges, owner map or not, and container boots (`sealantd boot`) keep the posture they had. The boot log names a microVM's posture as `privilege posture: microVM normal boot: …`.
+- dd9f58a: The macOS `sealant-vmd` bundle now reports its release version on `/v1/health` and `--version` instead of `0.0.0`. Each `-next` build also attaches `sealant-vmd-darwin-arm64.tar.gz` and its `.sha256` to a GitHub prerelease tagged `v<version>`, where `mend server setup` downloads it.
+- fca1486: Live `file.changed` events no longer miss files inside a directory created within a new directory.
+  When a tool ran `mkdir -p a/b` and the second directory appeared while the daemon was still adding
+  watches for the first, `a/b` was reported once but never watched, so later writes inside it raised
+  no event until the shutdown diff. The daemon now lists a new directory again after adding its
+  watches, until no new directory turns up.
+
 ## 0.20.0
 
 ### Minor Changes
@@ -321,11 +820,11 @@ rev-list --stdin` got their whole input before their answer was read: once the a
 standby no session claimed (…)` on stderr, which Core's recovery sweep already releases on
     (`nothing-to-save`). Once any claim or writer was admitted none of this applies again.
 
-        Before, a claimed standby whose re-plan failed kept its placeholder captures queued forever
-        (`lease-lost`). Its final flush never completed, and the launch waited 12 minutes, failed and
-        needed a discard. Mend binds a `complete` answer to the lease epoch its claim took, so to act
-        on the answer itself it must read a claimed standby's answer under the placeholder's epoch and
-        its `standby:<id>` launch as nothing to save. Until then it sees the executor end.
+            Before, a claimed standby whose re-plan failed kept its placeholder captures queued forever
+            (`lease-lost`). Its final flush never completed, and the launch waited 12 minutes, failed and
+            needed a discard. Mend binds a `complete` answer to the lease epoch its claim took, so to act
+            on the answer itself it must read a claimed standby's answer under the placeholder's epoch and
+            its `standby:<id>` launch as nothing to save. Until then it sees the executor end.
 
   - **A base restores in its own formats (F4b).** When the plan's workspace class carries no
     `.git/config` or reftable tables (Mend's capture 0), the workspace sweep now leaves the ones
