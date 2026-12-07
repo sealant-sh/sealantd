@@ -274,6 +274,20 @@ async fn address_answer(
         }
     };
     if lookup.rcode == RCODE_NXDOMAIN {
+        // Docker Desktop, OrbStack, and rootless DinD's DNS forwarders answer NXDOMAIN instead of
+        // RFC 4074 NOERROR (NODATA) for AAAA on A-only hosts (and vice versa). Under RFC 8020,
+        // musl's getaddrinfo treats NXDOMAIN on either address query as authoritative non-existence
+        // for the whole name, failing lookups even when the other record type has valid addresses.
+        let sibling = if qtype == TYPE_AAAA {
+            TYPE_A
+        } else {
+            TYPE_AAAA
+        };
+        if let Ok(other) = shared.resolver.lookup(lookup_host, sibling).await
+            && other.rcode == RCODE_NOERROR
+        {
+            return ctx.reply(RCODE_NOERROR, &[]);
+        }
         return ctx.reply(RCODE_NXDOMAIN, &[]);
     }
     let mut answers = Vec::with_capacity(lookup.ips.len());

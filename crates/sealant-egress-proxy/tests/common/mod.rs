@@ -142,16 +142,20 @@ fn read_name(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
     Some((labels.join("."), pos))
 }
 
-fn fake_answer(records: &HashMap<String, Vec<Rec>>, query: &[u8]) -> Option<Vec<u8>> {
+fn fake_answer(
+    records: &HashMap<String, Vec<Rec>>,
+    query: &[u8],
+    nxdomain_empty_type: bool,
+) -> Option<Vec<u8>> {
     let id = &query[..2];
     let (name, pos) = read_name(query, 12)?;
     let qtype = u16::from_be_bytes([*query.get(pos)?, *query.get(pos + 1)?]);
     let question = &query[12..pos + 4];
     let (rcode, answers): (u16, Vec<&Rec>) = match records.get(&name) {
         None => (3, Vec::new()),
-        Some(recs) => (
-            0,
-            recs.iter()
+        Some(recs) => {
+            let matching: Vec<&Rec> = recs
+                .iter()
                 .filter(|r| {
                     matches!(
                         (r, qtype),
@@ -161,8 +165,14 @@ fn fake_answer(records: &HashMap<String, Vec<Rec>>, query: &[u8]) -> Option<Vec<
                             | (Rec::Srv(..), 33)
                     )
                 })
-                .collect(),
-        ),
+                .collect();
+            let rcode = if nxdomain_empty_type && matching.is_empty() {
+                3
+            } else {
+                0
+            };
+            (rcode, matching)
+        }
     };
     let mut out = Vec::new();
     out.extend_from_slice(id);
@@ -199,6 +209,17 @@ fn fake_answer(records: &HashMap<String, Vec<Rec>>, query: &[u8]) -> Option<Vec<
 
 impl FakeDns {
     pub(crate) async fn start(records: HashMap<String, Vec<Rec>>) -> Self {
+        Self::start_inner(records, false).await
+    }
+
+    /// Mimics Docker Desktop / OrbStack / rootless DinD's DNS forwarders, which answer NXDOMAIN
+    /// instead of NOERROR (NODATA) when a host exists for another record type (e.g. A-only host
+    /// queried for AAAA).
+    pub(crate) async fn start_nxdomain_empty_type(records: HashMap<String, Vec<Rec>>) -> Self {
+        Self::start_inner(records, true).await
+    }
+
+    async fn start_inner(records: HashMap<String, Vec<Rec>>, nxdomain_empty_type: bool) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let queries = Arc::new(Mutex::new(Vec::new()));
@@ -213,7 +234,7 @@ impl FakeDns {
                     let qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
                     seen.lock().unwrap().push((name, qtype));
                 }
-                if let Some(reply) = fake_answer(&records, &buf[..n]) {
+                if let Some(reply) = fake_answer(&records, &buf[..n], nxdomain_empty_type) {
                     let _ = socket.send_to(&reply, peer).await;
                 }
             }
@@ -438,9 +459,13 @@ impl Harness {
         records: HashMap<String, Vec<Rec>>,
         upstream_roots: RootCertStore,
     ) -> Self {
+        let dns = FakeDns::start(records).await;
+        Self::start_with_dns(dns, upstream_roots).await
+    }
+
+    pub(crate) async fn start_with_dns(dns: FakeDns, upstream_roots: RootCertStore) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let admin = dir.path().join("proxy-admin.sock");
-        let dns = FakeDns::start(records).await;
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut config = ProxyConfig::new(&admin, dns.addr);
         config.explicit_http = Some(any);
