@@ -19,6 +19,7 @@
 mod boot;
 mod config;
 mod conventions;
+mod dns;
 mod http;
 mod pipeline;
 pub mod scrub;
@@ -174,6 +175,7 @@ pub fn start(config: &Config) {
             Some(link_trace(scrub::scrub_event(event)))
         }));
         options.before_breadcrumb = Some(Arc::new(|_| None));
+        options.transport = Some(Arc::new(http::SentryTransportFactory));
         let guard = sentry::init(options);
         *state.sentry.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
     }

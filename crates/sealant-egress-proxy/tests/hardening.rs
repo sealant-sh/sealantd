@@ -596,3 +596,37 @@ async fn policy_tombstones_for_a_host_and_its_only_secret_keep_its_port_watched(
     assert_eq!(h.put_policy(&policy).await.0, 200);
     assert_revoked_sni_refused_on_15444(&h, &public, port, &seen).await;
 }
+
+/// Docker Desktop / OrbStack / rootless DinD's DNS forwarders return NXDOMAIN for AAAA on
+/// A-only hosts (and vice versa). The proxy must turn that into RFC 4074 NOERROR (NODATA) so
+/// musl guests (sealantd, codex, Alpine) do not treat the whole host as nonexistent.
+#[tokio::test]
+async fn upstream_nxdomain_for_aaaa_on_a_only_host_becomes_nodata() {
+    const NOERROR: u8 = 0;
+    const NXDOMAIN: u8 = 3;
+    const A: u16 = 1;
+    const AAAA: u16 = 28;
+
+    let dns = FakeDns::start_nxdomain_empty_type(records(&[(
+        "v4only.test",
+        vec![Rec::A("93.184.216.34".parse().unwrap())],
+    )]))
+    .await;
+    let h = Harness::start_with_dns(dns, Ca::new("public").roots()).await;
+    assert_eq!(h.put_policy(&base_policy(1)).await.0, 200);
+
+    // Query AAAA first (cold cache): upstream says NXDOMAIN for AAAA, NOERROR for A -> NODATA.
+    let (rcode, answers) = dns_query(h.dns_addr(), "v4only.test", AAAA).await;
+    assert_eq!(rcode, NOERROR);
+    assert!(answers.is_empty());
+
+    // A still resolves cleanly.
+    let (rcode, answers) = dns_query(h.dns_addr(), "v4only.test", A).await;
+    assert_eq!(rcode, NOERROR);
+    assert_eq!(answers, vec![(A, vec![93, 184, 216, 34])]);
+
+    // A genuinely missing domain (both A and AAAA return NXDOMAIN) still answers NXDOMAIN.
+    let (rcode, answers) = dns_query(h.dns_addr(), "missing.test", AAAA).await;
+    assert_eq!(rcode, NXDOMAIN);
+    assert!(answers.is_empty());
+}
