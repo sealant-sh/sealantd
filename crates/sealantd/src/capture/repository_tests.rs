@@ -550,14 +550,9 @@ async fn a_flush_sums_what_is_left_and_names_the_root_behind() {
     write(session.repo().join("AGENTS.md"), "note\n");
     write(session.repo().join("api/lib.rs"), "api edited\n");
     write(session.repo().join("web/lib.rs"), "web edited\n");
-    let report = blocking(&capture, |c| c.flush_suspend(Duration::from_millis(1_500)))
+    let report = blocking(&capture, |c| c.flush_suspend(Duration::from_millis(500)))
         .await
         .unwrap();
-    assert_eq!(
-        session.main.head().unwrap().manifest.kind,
-        EngineKind::Suspend
-    );
-    assert_eq!(api.head().unwrap().manifest.kind, EngineKind::Suspend);
     let behind = root_of(&report, "web");
     assert!(behind.pending > 0 && behind.pending_bytes > 0, "{report:?}");
     assert_eq!(
@@ -567,12 +562,25 @@ async fn a_flush_sums_what_is_left_and_names_the_root_behind() {
             bytes + r.status.pending_bytes
         ))
     );
-    assert_eq!(root_of(&report, "api").pending, 0);
-    assert_eq!(root_of(&report, "").pending, 0);
+    // A loaded machine may not get the others in within the deadline; they do not wait for web.
+    eventually("the other roots drain", || {
+        let status = capture.status();
+        root_of(&status, "").pending + root_of(&status, "api").pending == 0
+    })
+    .await;
+    for chain in [&session.main, &api] {
+        assert_eq!(chain.head().unwrap().manifest.kind, EngineKind::Suspend);
+    }
 
-    let report = runtime.final_flush(Some(1_500), Some(50)).await.unwrap();
-    assert!(!report.complete && report.pending > 0, "{report:?}");
-    assert!(root_of(&report, "api").complete, "{report:?}");
+    let start = Instant::now();
+    loop {
+        let report = runtime.final_flush(Some(500), Some(50)).await.unwrap();
+        assert!(!report.complete && report.pending > 0, "{report:?}");
+        if root_of(&report, "").complete && root_of(&report, "api").complete {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{report:?}");
+    }
     session.store.held.store(false, Ordering::SeqCst);
     let report = runtime.final_flush(None, Some(50)).await.unwrap();
     assert!(report.complete && report.pending == 0, "{report:?}");

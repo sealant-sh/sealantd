@@ -1,13 +1,14 @@
 # What the capture staging queue model stands for. .agents/skills/capture-queue says how to keep it
 # true: its Coverage record maps each model action to the code below.
 #
-# sync: the commit whose code the model was last confirmed to describe. fac203c89d is the
-# SLNT-1333 fix on its branch (sealantd#242), checked at full bounds: its one engine.rs hunk
-# leaves `.git/index` out of a small snap's workspace listing when the git class carries the
-# index rebuilt, and touches no queue write, coalesce, hoist, repair or resume, so no action
-# changed. Its squash commit on main holds the same covered files byte for byte. Move it only
-# as the skill's step 1 and full run say.
-sync fac203c89dc1c5971c42413b2a108025710aed12
+# sync: the commit whose code the model was last confirmed to describe. b8c0db13b6 is SLNT-1767
+# (repository roots) on its branch, checked at full bounds. Its engine.rs hunks choose what a small
+# snap reads and which git section it writes (a root that is no repository, the roots other engines
+# capture); they touch no queue write, coalesce, hoist, repair or resume, so no action changed. Each
+# repository has a queue of its own, which the model describes as it does the main root's. Its
+# squash commit on main holds the same covered files byte for byte. Move it only as the skill's
+# step 1 and full run say.
+sync b8c0db13b6ecf39d6a25f1f1aa296aa4dc835760
 
 model CaptureQueue.tla
 model check.sh
