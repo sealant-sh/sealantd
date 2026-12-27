@@ -255,6 +255,51 @@ fn a_root_made_capture_comes_back_writable_by_every_person() {
 /// Codex databases at the recorded modes (0600 stays 0600). A 0600 transcript in a shared
 /// conversation comes back group-writable, so the other person can append to it, and cannot read
 /// the owner's own transcript. A removed member's directory, absent from the map, stays root's.
+/// The main root of a multi-repository project is no repository (ADR-0016), and its files are the
+/// group's all the same: every person edits the project's note and writes beside the repositories.
+#[test]
+fn a_plain_root_comes_back_writable_by_every_person() {
+    if !root() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    chmod(tmp.path(), 0o755);
+    let from = tmp.path().join("repo");
+    write(&from.join("AGENTS.md"), "note\n", 0o644);
+    write(&from.join("notes/plan.md"), "plan\n", 0o644);
+    let mut config = CaptureConfig::new("wt-owners", 1, &from);
+    config.plain = true;
+    let mut engine = CaptureEngine::open(config, None).unwrap();
+    engine
+        .snap(SnapRequest {
+            kind: CaptureKind::Final,
+            class: Class::Small,
+            seq: 1,
+        })
+        .unwrap();
+    let sink = Arc::new(LocalDir::new(&tmp.path().join("store")).unwrap());
+    let registrar = Arc::new(InMemoryRegistrar::new("wt-owners", 1, None));
+    engine
+        .shipper(sink.clone(), registrar.clone())
+        .ship_pending()
+        .unwrap();
+    let to = tmp.path().join("back");
+    let mut targets = MaterializeTargets::new(&to, None);
+    targets.owners = Some(owners());
+    Materializer::new(sink.as_ref(), targets)
+        .materialize(&registrar.head().unwrap().manifest, MaterializeClass::All)
+        .unwrap();
+    let (uid, gid, mode) = stat(&to);
+    assert_eq!((uid, gid, mode & 0o2070), (ALICE, GID, 0o2070));
+    let at = to.display();
+    assert!(as_user(
+        BOB,
+        &format!(
+            "echo x >> {at}/AGENTS.md && echo x >> {at}/notes/plan.md && echo x > {at}/new.md"
+        )
+    ));
+}
+
 #[test]
 fn each_person_s_saved_directory_is_restored_with_their_uid() {
     if !root() {
