@@ -64,6 +64,7 @@ fn boot(base: &Path) -> CaptureBoot {
             staging_dir: root.join(".sealantd/capture"),
         },
         resumed: false,
+        session: Default::default(),
     }
 }
 

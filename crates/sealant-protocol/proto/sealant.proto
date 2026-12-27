@@ -771,7 +771,29 @@ message ProcessAttached {
   // End comes before `channel_id`'s, which carries the exit.
   optional string stderr_channel_id = 5;
 }
-message CaptureStaged { uint64 n = 1; string capture_id = 2; CaptureKind kind = 3; bool unchanged = 4; }
+message CaptureStaged {
+  uint64 n = 1;
+  string capture_id = 2;
+  CaptureKind kind = 3;
+  bool unchanged = 4;
+  // The session's repositories (ADR-0016), each snapped with the main root by the same command:
+  // the fields above are the main root's. Empty when the session holds none, and from an older
+  // daemon.
+  repeated CaptureRepositoryStaged repositories = 5;
+}
+// What `capture.now` staged in one of the session's repositories. A snap that failed there fails
+// nothing else: `error` says why, and the repository's next snap takes what this one missed.
+message CaptureRepositoryStaged {
+  string name = 1;
+  // The root, absolute.
+  string path = 2;
+  string worktree_id = 3;
+  // The capture staged, or the unchanged newest one; absent when the snap failed.
+  optional uint64 n = 4;
+  optional string capture_id = 5;
+  bool unchanged = 6;
+  optional string error = 7;
+}
 // One class's snaps (`CaptureStatusReport.snaps`). A snap that fails for any reason, scheduled or
 // forced, is counted here and its error kept until one succeeds.
 message CaptureClassSnaps {
@@ -887,6 +909,26 @@ message CaptureStatusReport {
   // given to the change's owner and the group at boot. False without a map and from an older
   // daemon: a control plane expecting the per-person layout refuses the executor then.
   bool owner_map = 32;
+  // Every root this executor captures, the main one first, when the session holds repositories
+  // (ADR-0016); empty with a main root alone, and from an older daemon. Then, in this message:
+  // `pending`, `pending_bulk`, `pending_bytes` and `staged_bytes` are summed over the roots;
+  // `refused`, `bulk_building` and `repairing` hold for any of them; `complete` is true only when
+  // every root is complete, and `incomplete_reason` is the first one's in this order that is not.
+  // Everything else is the main root's, `fenced` and `paused` included: a repository whose lease
+  // is lost stops no other root and pauses no harness, and its own entry says so.
+  repeated CaptureRootStatus roots = 33;
+}
+// One capture root of a session that holds repositories.
+message CaptureRootStatus {
+  // The repository's name; empty for the main root.
+  string name = 1;
+  // The root, absolute.
+  string path = 2;
+  // That root's own status (its `roots` is empty), at its position in its own order. A root the
+  // plan names that no engine could be started on has `incomplete_reason` `unavailable`; a path
+  // that holds something other than a repository, which the main root keeps capturing when it
+  // lies under it, has `not_a_repository` and makes no flush incomplete.
+  CaptureStatusReport status = 3;
 }
 // A capture step past its bound (`CaptureStatusReport.overdue`).
 message CaptureOverdue {
@@ -910,7 +952,43 @@ message CaptureReplanned {
   uint64 files_skipped = 7;
   uint64 bytes_skipped = 8;
   uint64 removed = 9;
+  // The plan named what the executor already had, repositories included; nothing was done.
   bool unchanged = 10;
+  // What the re-plan did with each repository the plan names, and each it no longer does
+  // (ADR-0016). The fields above are the main root's. A repository that failed fails neither the
+  // command nor any other root. Empty when there is none, and from an older daemon.
+  repeated CaptureRepositoryReplanned repositories = 11;
+}
+// What a `capture.replan` did with a repository.
+enum CaptureRepositoryOutcome {
+  CAPTURE_REPOSITORY_OUTCOME_UNSPECIFIED = 0;
+  // Its engine already captures it as the plan says.
+  CAPTURE_REPOSITORY_OUTCOME_UNCHANGED = 1;
+  // Its head was materialised and its engine started, or moved to the identity the plan names.
+  CAPTURE_REPOSITORY_OUTCOME_MATERIALISED = 2;
+  // The repository found at its path was kept as it is, and a checkpoint of it staged.
+  CAPTURE_REPOSITORY_OUTCOME_ADOPTED = 3;
+  // Its own staging on this disk continues its chain: the disk was left as it is.
+  CAPTURE_REPOSITORY_OUTCOME_RESUMED = 4;
+  // The plan no longer names it: its engine stopped, the directory was left.
+  CAPTURE_REPOSITORY_OUTCOME_STOPPED = 5;
+  // See `error_code` and `error`.
+  CAPTURE_REPOSITORY_OUTCOME_FAILED = 6;
+}
+message CaptureRepositoryReplanned {
+  string name = 1;
+  string path = 2;
+  string worktree_id = 3;
+  uint64 epoch = 4;
+  CaptureRepositoryOutcome outcome = 5;
+  // The capture it stands on: the head materialised, or the checkpoint an adopt staged.
+  optional uint64 head_n = 6;
+  optional string head_capture_id = 7;
+  // `not_a_repository` (the path holds something else), `invalid_repository` (the plan names a
+  // path this daemon does not capture), `store_unfit`, `restore_failed` or `snapshot_failed` (an
+  // adopted repository's engine runs, but its checkpoint could not be taken yet).
+  optional string error_code = 8;
+  optional string error = 9;
 }
 
 message CommandResult {

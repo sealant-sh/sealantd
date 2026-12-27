@@ -957,6 +957,7 @@ fn capture_leaves_every_harness_credential_out() {
         harness_home: Some(fx.home.clone()),
         bulk_dirs: config.bulk_dirs.clone(),
         staging_dir: config.staging_dir(),
+        excluded: Default::default(),
     };
     let listing = roots
         .workspace_listing(&GitRepo::open(&fx.root).unwrap(), &[])

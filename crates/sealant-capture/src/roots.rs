@@ -1,16 +1,73 @@
 //! The capture roots: which on-disk paths each chunked class carries, as one policy the engine's
 //! listings and the materializer's sweep share. Whatever a snap would list is exactly what a
 //! materialize may remove when the plan no longer has it; everything else on disk is left alone.
+//!
+//! A root can hold other capture roots (ADR-0016: `/workspace/repo/<name>` under a plain
+//! `/workspace/repo`): each is captured by an engine of its own, so this root never lists, sweeps
+//! or writes there ([`ExcludedRoots`]).
 
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::gitpack::{GitError, GitRepo};
 use crate::index::{self, DAEMON_DIR, Listing, has_component_in, rel_key};
 use crate::longpath;
 use crate::tree::{key_of, os_of_key};
+
+/// The capture roots under this one that another engine captures, absolute paths. Shared by the
+/// engine, its watcher and its materializer: a re-plan that adds a repository changes what all
+/// three leave alone at once.
+#[derive(Debug, Clone, Default)]
+pub struct ExcludedRoots(Arc<RwLock<Vec<PathBuf>>>);
+
+impl ExcludedRoots {
+    /// The roots now.
+    #[must_use]
+    pub fn get(&self) -> Vec<PathBuf> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace them; `true` when that changed anything.
+    pub fn set(&self, mut roots: Vec<PathBuf>) -> bool {
+        roots.sort();
+        roots.dedup();
+        let mut held = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if *held == roots {
+            return false;
+        }
+        *held = roots;
+        true
+    }
+
+    /// Whether `abs` is one of them or under one.
+    #[must_use]
+    pub fn holds(&self, abs: &Path) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|root| abs.starts_with(root))
+    }
+
+    /// Those under `root`, relative to it, `/`-separated.
+    #[must_use]
+    pub fn relative_to(&self, root: &Path) -> Vec<String> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|excluded| excluded.strip_prefix(root).ok())
+            .map(rel_key)
+            .filter(|rel| !rel.is_empty())
+            .collect()
+    }
+}
 
 /// Where the classes live on disk.
 #[derive(Debug, Clone)]
@@ -23,13 +80,17 @@ pub struct ClassRoots {
     pub bulk_dirs: Vec<String>,
     /// The staging directory (never listed, never swept).
     pub staging_dir: PathBuf,
+    /// Capture roots under this one, never listed, swept or written here.
+    pub excluded: ExcludedRoots,
 }
 
 impl ClassRoots {
-    /// The daemon's own paths: staging, `<root>/.sealantd`, the harness home as a whole.
+    /// The paths no class of this root holds as its own: staging, `<root>/.sealantd`, the
+    /// harness home as a whole, and every other capture root under this one.
     #[must_use]
     pub fn is_daemon_path(&self, abs: &Path) -> bool {
         abs == self.staging_dir
+            || self.excluded.holds(abs)
             || abs == self.root.join(DAEMON_DIR)
             || self.harness_home.as_deref() == Some(abs)
     }
@@ -145,6 +206,30 @@ impl ClassRoots {
                 listing.mount_file(&format!("tree/{}", rel_key(&rel)), "tree", root, &abs);
             }
         }
+        self.mount_harness(&mut listing);
+        Ok(listing)
+    }
+
+    /// [`Self::workspace_listing`] of a root that is no repository: `tree/` is every file under
+    /// the root but the bulk directories, the daemon's paths and the other capture roots. No
+    /// ignore rule applies (there is no repository to have one), and a `.git` someone made at the
+    /// root is files like any other.
+    #[must_use]
+    pub fn plain_listing(&self) -> Listing {
+        let mut listing = Listing::default();
+        let bulk = &self.bulk_dirs;
+        listing.mount(
+            "tree",
+            &self.root,
+            "",
+            |abs, _, name| bulk.iter().any(|b| b == name) || self.is_daemon_path(abs),
+            |_, _, _| true,
+        );
+        self.mount_harness(&mut listing);
+        listing
+    }
+
+    fn mount_harness(&self, listing: &mut Listing) {
         // Mounted whatever it is: a home that is a symlink to a directory is walked through
         // the link, and one that is not a directory is unreadable, never nothing (review
         // 2026-09-28, eighth pass, #1). One that does not exist holds nothing.
@@ -164,7 +249,6 @@ impl ClassRoots {
                 |abs, _, _| !credential(abs),
             );
         }
-        Ok(listing)
     }
 
     /// The bulk class listing: every bulk directory under the root.

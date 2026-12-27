@@ -232,7 +232,7 @@
 //! ```json
 //! → {"worktree_id":null,"epoch":0,"platform":"linux-x86_64-gnu","manifest_format":2,
 //!    "manifest_features":["worktree_meta","symrefs","other_bulk","raw_names","final_seal","git_trees",
-//!      "object_format","ref_format","wide_times"]}
+//!      "object_format","ref_format","wide_times","repositories"]}
 //! ← 409 {"reason":"manifest-features","message":"…","missing":["final_seal"]}
 //! ```
 //!
@@ -283,6 +283,29 @@
 //! ← {…,"remotes":[{"name":"origin","url":"git@github.com:acme/api.git"}]}
 //! ```
 //!
+//! # Repositories of the session
+//!
+//! A session can hold repositories beside its main worktree (ADR-0016): each is a root of its
+//! own at `path`, captured by an engine of its own under its own `worktree_id` and `epoch`. The
+//! plan names them in `repositories`, only to an executor whose `manifest_features` lists
+//! `repositories` (one that does not ignores them and captures the main root alone). A path is
+//! `<working directory>/<name>` (a repository of a multi-repository project, whose main root is
+//! then no repository) or `<workspace root>/repos/<name>` (a project added to the session).
+//! `existing` says what to do with a repository already at the path that no engine captures:
+//! `materialise` brings it to `head`, `adopt` keeps the disk and registers it as the chain's next
+//! capture. Every later call for a repository carries its own `worktree_id` and `epoch`, so the
+//! registrar admits each of the session's worktree ids on the one session token.
+//!
+//! ```json
+//! ← {…,"repositories":[{"name":"api","path":"/workspace/repo/api","worktree_id":"wt-api",
+//!    "epoch":2,"head":{…},"get_urls":{…},"existing":"materialise",
+//!    "remotes":[{"name":"origin","url":"git@github.com:acme/api.git"}]}]}
+//! ```
+//!
+//! The main root of a multi-repository project is no repository: its captures' git section names
+//! nothing (`packs: []`, `refs: {}`, `head: ""`, no trees). A head like that is one that holds the
+//! `repositories` feature, so an executor that does not read it is never handed one.
+//!
 //! ```json
 //! → {"worktree_id":"wt","epoch":0,"platform":"linux-x86_64-gnu"}
 //! ← {"worktree_id":"wt","epoch":3,"head":{"n":7,"capture_id":"…","manifest_key":"…",
@@ -301,7 +324,7 @@ use crate::manifest::{
 
 /// Every manifest feature this build reads, validates and carries on (`plan.get`
 /// `manifest_features`): see the module docs.
-pub const MANIFEST_FEATURES: [&str; 9] = [
+pub const MANIFEST_FEATURES: [&str; 10] = [
     "worktree_meta",
     "symrefs",
     "other_bulk",
@@ -311,7 +334,14 @@ pub const MANIFEST_FEATURES: [&str; 9] = [
     "object_format",
     "ref_format",
     "wide_times",
+    REPOSITORIES_FEATURE,
 ];
+
+/// The feature an executor that carries repository roots lists (ADR-0016, # Repositories of the
+/// session). Not one a store must read to hold a capture: a store that does not list it plans no
+/// repositories, and everything it is sent is as before.
+pub const REPOSITORIES_FEATURE: &str = "repositories";
+
 use crate::transport::{ChannelTransport, TransportError};
 
 /// `plan.get`.
@@ -435,6 +465,49 @@ pub struct PlanGetResponse {
     /// then no seal is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// The session's repositories beside the main worktree, each a capture root of its own
+    /// (# Repositories of the session). Absent from an older registrar's answer, and when the
+    /// session has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<PlanRepository>,
+}
+
+/// One repository of the session (# Repositories of the session): a root captured by an engine
+/// of its own, under a worktree identity of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRepository {
+    /// The directory name; the last component of `path`.
+    pub name: String,
+    /// Absolute path of the root.
+    pub path: String,
+    /// The repository's worktree.
+    pub worktree_id: String,
+    /// The lease epoch this executor holds on it.
+    pub epoch: u64,
+    /// The chain head to materialize; `None` when nothing is registered yet.
+    #[serde(default)]
+    pub head: Option<HeadInfo>,
+    /// Key → presigned GET URL for what the head needs.
+    #[serde(default)]
+    pub get_urls: BTreeMap<String, String>,
+    /// What to do with a repository already at `path` that no engine captures.
+    #[serde(default)]
+    pub existing: ExistingRoot,
+    /// Remotes the repository should have, as [`PlanGetResponse::remotes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<PlanRemote>,
+}
+
+/// What to do with a repository found at a [`PlanRepository::path`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExistingRoot {
+    /// Bring it to the plan's head, as a boot does.
+    #[default]
+    #[serde(alias = "materialize")]
+    Materialise,
+    /// Keep the disk as it is and register it as the chain's next capture.
+    Adopt,
 }
 
 fn manifest_format_one() -> u32 {
@@ -488,6 +561,7 @@ pub fn missing_manifest_features(
         ),
         ("ref_format", planned.sections.git.ref_format.is_some()),
         ("wide_times", wide_times),
+        (REPOSITORIES_FEATURE, planned.sections.git.is_absent()),
     ]
     .into_iter()
     .filter(|(feature, held)| *held && !reads.iter().any(|r| r == feature))
@@ -1517,6 +1591,7 @@ impl Registrar for InMemoryRegistrar {
             manifest_format: self.manifest_format.min(reads),
             manifest_features: self.manifest_features.clone(),
             executor: self.executor.clone(),
+            repositories: Vec::new(),
         })
     }
 
@@ -1724,6 +1799,125 @@ impl Registrar for InMemoryRegistrar {
                 "capture is not the chain head".to_owned(),
             )),
         }
+    }
+}
+
+/// The in-memory registrar of a session with repositories (ADR-0016): the main worktree's and one
+/// per repository, each with its own chain, epoch and lease. A call goes to the registrar of the
+/// worktree it names, and one naming any other is refused, as Mend refuses it.
+#[derive(Debug)]
+pub struct SessionRegistrar {
+    main: Arc<InMemoryRegistrar>,
+    repositories: Mutex<Vec<SessionRepository>>,
+}
+
+/// One repository of a [`SessionRegistrar`].
+#[derive(Debug, Clone)]
+struct SessionRepository {
+    name: String,
+    path: String,
+    existing: ExistingRoot,
+    registrar: Arc<InMemoryRegistrar>,
+}
+
+impl SessionRegistrar {
+    /// A session whose main worktree is `main`'s, with no repository yet.
+    #[must_use]
+    pub fn new(main: Arc<InMemoryRegistrar>) -> Self {
+        Self {
+            main,
+            repositories: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<SessionRepository>> {
+        self.repositories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Name the repository at `path` in every plan from now on.
+    pub fn add_repository(
+        &self,
+        path: &std::path::Path,
+        existing: ExistingRoot,
+        registrar: Arc<InMemoryRegistrar>,
+    ) {
+        self.lock().push(SessionRepository {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: path.to_string_lossy().into_owned(),
+            existing,
+            registrar,
+        });
+    }
+
+    /// Leave the repository called `name` out of every plan from now on.
+    pub fn remove_repository(&self, name: &str) {
+        self.lock().retain(|r| r.name != name);
+    }
+
+    fn of(&self, worktree_id: &str) -> Result<Arc<InMemoryRegistrar>, RegistrarError> {
+        if self.main.worktree_id() == worktree_id {
+            return Ok(Arc::clone(&self.main));
+        }
+        self.lock()
+            .iter()
+            .find(|r| r.registrar.worktree_id() == worktree_id)
+            .map(|r| Arc::clone(&r.registrar))
+            .ok_or_else(|| RegistrarError::Protocol(format!("wrong-worktree {worktree_id}")))
+    }
+}
+
+impl Registrar for SessionRegistrar {
+    fn plan_get(&self, req: &PlanGetRequest) -> Result<PlanGetResponse, RegistrarError> {
+        let mut plan = self.main.plan_get(req)?;
+        let reads = req.manifest_features.iter().flatten();
+        if !reads.into_iter().any(|f| f == REPOSITORIES_FEATURE) {
+            return Ok(plan);
+        }
+        for repository in self.lock().clone() {
+            let own = repository.registrar.plan_get(&PlanGetRequest {
+                worktree_id: None,
+                ..req.clone()
+            })?;
+            plan.repositories.push(PlanRepository {
+                name: repository.name,
+                path: repository.path,
+                worktree_id: own.worktree_id,
+                epoch: own.epoch,
+                head: own.head,
+                get_urls: own.get_urls,
+                existing: repository.existing,
+                remotes: own.remotes,
+            });
+        }
+        Ok(plan)
+    }
+
+    fn upload_urls(&self, req: &UploadUrlsRequest) -> Result<UploadUrlsResponse, RegistrarError> {
+        self.of(&req.worktree_id)?.upload_urls(req)
+    }
+
+    fn upload_complete(
+        &self,
+        req: &UploadCompleteRequest,
+    ) -> Result<UploadCompleteResponse, RegistrarError> {
+        self.of(&req.worktree_id)?.upload_complete(req)
+    }
+
+    fn capture_register(&self, req: &RegisterRequest) -> Result<RegisterResponse, RegistrarError> {
+        self.of(&req.worktree_id)?.capture_register(req)
+    }
+
+    fn lease_heartbeat(&self, req: &HeartbeatRequest) -> Result<HeartbeatResponse, RegistrarError> {
+        self.of(&req.worktree_id)?.lease_heartbeat(req)
+    }
+
+    fn change_summary(&self, req: &ChangeSummaryRequest) -> Result<(), RegistrarError> {
+        self.of(&req.worktree_id)?.change_summary(req)
     }
 }
 
@@ -2760,7 +2954,8 @@ mod tests {
                 "git_trees",
                 "object_format",
                 "ref_format",
-                "wide_times"
+                "wide_times",
+                "repositories"
             ])
         );
         let bare = PlanGetRequest {

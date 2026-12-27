@@ -109,6 +109,7 @@ fn a_shutdown_whose_store_is_down_exits_75_at_its_deadline_with_staging_kept() {
             staging_dir: ws.join(".sealantd/capture"),
         },
         resumed: false,
+        session: Default::default(),
     };
 
     let socket = base.join("run/control.sock");

@@ -990,6 +990,9 @@ impl CadenceRunner {
                 policy: config.watch.clone(),
                 invalidations: Some(engine.invalidations()),
                 aliases: Some(engine.aliases()),
+                excluded: config.excluded.clone(),
+                plain: config.plain,
+                ledger: config.watches.clone(),
             }
         };
         let weak: Weak<Shared> = Arc::downgrade(&self.shared);

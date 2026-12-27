@@ -1325,6 +1325,33 @@ pub struct CaptureStaged {
     pub kind: CaptureKind,
     /// Nothing changed since the previous capture; `n` and `capture_id` name that one.
     pub unchanged: bool,
+    /// The session's repositories (ADR-0016), snapped with the main root by the same command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<CaptureRepositoryStaged>,
+}
+
+/// What `capture.now` staged in one of the session's repositories.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRepositoryStaged {
+    /// The repository's name.
+    pub name: String,
+    /// Its root, absolute.
+    pub path: String,
+    /// Its worktree.
+    pub worktree_id: String,
+    /// The capture staged (or the unchanged newest one); `None` when the snap failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u64>,
+    /// Its capture id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
+    /// Nothing changed since the previous capture.
+    #[serde(default)]
+    pub unchanged: bool,
+    /// Why the snap failed. Nothing else fails with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What a capture snapped (ADR-0015): the small class is git, `.git` bookkeeping and the harness
@@ -1472,6 +1499,25 @@ pub struct CaptureStatusReport {
     /// at the recorded modes, which no person can edit).
     #[serde(default)]
     pub owner_map: bool,
+    /// Every root this executor captures, the main one first, when the session holds
+    /// repositories (ADR-0016); empty with a main root alone. The counts of what is left
+    /// (`pending`, `pending_bulk`, `pending_bytes`, `staged_bytes`) are then summed over the
+    /// roots, `refused`, `bulk_building` and `repairing` hold for any of them, and `complete`
+    /// needs every one; everything else here is the main root's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<CaptureRootStatus>,
+}
+
+/// One capture root of a session that holds repositories ([`CaptureStatusReport::roots`]).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRootStatus {
+    /// The repository's name; empty for the main root.
+    pub name: String,
+    /// The root, absolute.
+    pub path: String,
+    /// The root's own status, at its position in its own order.
+    pub status: CaptureStatusReport,
 }
 
 /// A capture step past its bound ([`CaptureStatusReport::overdue`]).
@@ -1531,8 +1577,58 @@ pub struct CaptureReplanned {
     pub bytes_skipped: u64,
     /// Files and symlinks removed because the plan no longer names them.
     pub removed: u64,
-    /// The plan named the worktree, epoch and head the executor already had; nothing was done.
+    /// The plan named what the executor already had, repositories included; nothing was done.
     pub unchanged: bool,
+    /// What the re-plan did with each of the session's repositories (ADR-0016).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<CaptureRepositoryReplanned>,
+}
+
+/// What a `capture.replan` did with a repository.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureRepositoryOutcome {
+    /// Its engine already captures it as the plan says.
+    Unchanged,
+    /// Its head was materialised, or its engine moved to the identity the plan names.
+    Materialised,
+    /// The repository at its path was kept as it is and a checkpoint of it staged.
+    Adopted,
+    /// Its own staging on this disk continues its chain.
+    Resumed,
+    /// The plan no longer names it: its engine stopped, the directory was left.
+    Stopped,
+    /// See the error.
+    Failed,
+}
+
+/// One repository's part of a `capture.replan`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRepositoryReplanned {
+    /// The repository's name.
+    pub name: String,
+    /// Its root, absolute.
+    pub path: String,
+    /// Its worktree.
+    pub worktree_id: String,
+    /// The lease epoch the plan names for it.
+    pub epoch: u64,
+    /// What was done.
+    pub outcome: CaptureRepositoryOutcome,
+    /// The capture it stands on: the head materialised, or the checkpoint an adopt staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_n: Option<u64>,
+    /// Its capture id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_capture_id: Option<String>,
+    /// `not_a_repository`, `invalid_repository`, `store_unfit`, `restore_failed` or
+    /// `snapshot_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// The error in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result of `events.replaySpooled` and `events.claimSpooled`.

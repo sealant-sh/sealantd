@@ -2,6 +2,7 @@
 //! materialize the chain head onto local disk, and hand back an engine seeded to continue the
 //! chain under this session's lease epoch.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,11 @@ use sealant_capture::engine::Pickup;
 use sealant_capture::gitpack::GitRepo;
 use sealant_capture::manifest::{BulkState, DirFormat, Sections};
 use sealant_capture::materialize::{DiskState, MaterializedCapture};
-use sealant_capture::registrar::{PlanGetRequest, RegistrarMinter};
+use sealant_capture::registrar::{
+    HeadInfo, PlanGetRequest, PlanGetResponse, PlanRemote, RegistrarMinter,
+};
+use sealant_capture::roots::ExcludedRoots;
+use sealant_capture::watch::WatchLedger;
 use sealant_capture::{
     BlobSink, CaptureConfig, CaptureEngine, ChannelTransport, HttpRegistrar, MaterializeClass,
     MaterializeTargets, Materializer, PresignedHttp, Registrar,
@@ -19,6 +24,7 @@ use sealant_capture::{
 use crate::boot::config::CaptureSourceConfig;
 use crate::boot::error::BootError;
 use crate::boot::remotes;
+use crate::boot::repositories::{self, OnDisk, RepositoryError, RepositoryOpener, UnavailableRoot};
 use crate::boot::sources;
 
 /// The secret-environment key carrying the session token.
@@ -55,6 +61,25 @@ pub struct CaptureBoot {
     /// left as it is, and both classes are snapped once the cadence starts, so whatever changed
     /// after the last snap is captured.
     pub resumed: bool,
+    /// Its place among the session's roots (ADR-0016).
+    pub session: SessionRoots,
+}
+
+/// A root's place in a session that holds repositories (ADR-0016). A session with a main root
+/// alone has the default.
+#[derive(Debug, Default)]
+pub struct SessionRoots {
+    /// The repository's name; empty for the main root.
+    pub name: String,
+    /// The disk was taken as it was found, and no capture holds it yet: a checkpoint is staged as
+    /// soon as the engine starts.
+    pub adopted: bool,
+    /// The main root's: every repository brought up with it.
+    pub repositories: Vec<CaptureBoot>,
+    /// The main root's: the repositories the plan names that no engine captures.
+    pub unavailable: Vec<UnavailableRoot>,
+    /// The main root's: how a re-plan brings up a repository the session gains.
+    pub opener: Option<RepositoryOpener>,
 }
 
 /// Bring a stored head's sections to what this executor continues the chain from, given the
@@ -389,7 +414,7 @@ pub fn boot_from(
 /// [`boot_from`], its `plan.get` retried by `retry` on `clock`.
 fn boot_waiting(
     registrar: Arc<dyn Registrar>,
-    sink: Option<Arc<dyn BlobSink>>,
+    direct: Option<Arc<dyn BlobSink>>,
     source: &CaptureSourceConfig,
     working_directory: &Path,
     workspace_root: &Path,
@@ -440,33 +465,239 @@ fn boot_waiting(
         "capture plan fetched"
     );
 
-    let (sink, minter): (Arc<dyn BlobSink>, Option<SharedMinter>) = match sink {
-        Some(sink) => (sink, None),
-        None => {
-            let minter = Arc::new(RegistrarMinter::new(
-                registrar.clone(),
-                &worktree_id,
-                epoch,
-                plan.get_urls.clone(),
-            ));
-            let sink = PresignedHttp::with_transport(
-                Box::new(minter.clone()),
-                OBJECT_TIMEOUT,
-                // Built again rather than threaded through every `boot_from` caller: two small
-                // reads of the same bundles, once per boot.
-                &transport_of(source)?,
-            );
-            (Arc::new(sink), Some(minter))
-        }
-    };
+    let (sink, minter) = sink_for(
+        &registrar,
+        direct.as_ref(),
+        source,
+        &worktree_id,
+        epoch,
+        &plan.get_urls,
+    )?;
+    let terms = PlanTerms::of(&plan);
+    // The session's repositories (ADR-0016), looked at before anything is written: the main root
+    // leaves those under it alone from its first byte.
+    let surveyed = repositories::survey(&plan, working_directory, workspace_root, &[]);
+    if let Some((_, Err(error @ RepositoryError::Invalid { .. }))) = surveyed
+        .iter()
+        .find(|(_, looked)| matches!(looked, Err(RepositoryError::Invalid { .. })))
+    {
+        return Err(BootError::config(error.to_string()));
+    }
+    repositories::refuse_sources_inside(&plan)?;
+    let excluded = ExcludedRoots::default();
+    excluded.set(repositories::nested_roots(&surveyed, working_directory));
+    let watches = WatchLedger::default();
+    let mut boot = open_root(
+        RootSpec {
+            root: working_directory,
+            worktree_id: &worktree_id,
+            epoch,
+            head: plan.head.as_ref(),
+            remotes: &plan.remotes,
+            harness_home: source.harness_home.clone(),
+            plain: plain_root(
+                plan.head.as_ref(),
+                repositories::names_nested(&surveyed, working_directory),
+            ),
+            adopt: false,
+            excluded,
+            watches: watches.clone(),
+        },
+        &terms,
+        &registrar,
+        sink,
+        minter,
+        source,
+        workspace_root,
+    )?;
+    let resumed = boot.resumed;
+    let layout = &boot.layout;
 
-    let mut config = CaptureConfig::new(&worktree_id, epoch, working_directory);
-    config.harness_home = source.harness_home.clone();
+    // A standby holds nothing of any session until a claim or a writer is admitted: said on
+    // the disk before any user code can run, so a final flush or a recovery boot before either
+    // finds nothing to save (Docker end to end, round 8, F7; [`crate::unclaimed`]). A standby
+    // is what its launch declares: the plan's executor is a `standby:` launch, and the launcher
+    // named no worktree (the channel chose the placeholder). Nothing else is — a session's boot
+    // may name no worktree too, and its harness writes its work. Only on the disk's first boot:
+    // a restart keeps the marker it has, or has none because a claim or a writer removed it.
+    if first_boot
+        && source.worktree_id.is_none()
+        && plan
+            .executor
+            .as_deref()
+            .is_some_and(crate::unclaimed::is_standby_launch)
+        && !source.recovery
+        && !resumed
+    {
+        crate::unclaimed::record(
+            &layout.staging_dir,
+            &crate::unclaimed::Placeholder {
+                worktree_id: worktree_id.clone(),
+                epoch,
+                launch: plan.executor.clone(),
+            },
+        )
+        .map_err(|error| BootError::config(format!("capture unclaimed marker: {error}")))?;
+    }
+
+    // Content beside the worktree (Mend's folders and reference repositories): outside the
+    // worktree, so it is laid down after the head and never enters a capture.
+    sources::apply(boot.sink.as_ref(), &plan.sources, layout)?;
+
+    let opener = RepositoryOpener {
+        registrar,
+        direct_sink: direct,
+        source: source.clone(),
+        workspace_root: workspace_root.to_path_buf(),
+        watches,
+    };
+    for (repository, looked) in surveyed {
+        let opened = match looked {
+            // A recovery restores nothing, and no user code ran before a boot had materialized
+            // every repository: there is nothing of this one to save.
+            Ok(OnDisk::Empty) if source.recovery => {
+                tracing::warn!(
+                    repository = %repository.name,
+                    "recovery: the repository was never materialized on this disk"
+                );
+                continue;
+            }
+            Ok(found) => opener.open(&repository, found, &terms),
+            Err(error) => Err(error),
+        };
+        match opened {
+            Ok(root) => boot.session.repositories.push(root),
+            // Not the session's repository, and never was: said, and the rest of the session is
+            // unaffected.
+            Err(error @ RepositoryError::NotARepository { .. }) => {
+                tracing::error!(repository = %repository.name, %error, "repository not captured");
+                boot.session
+                    .unavailable
+                    .push(UnavailableRoot::of(&repository, false));
+            }
+            // A recovery saves every root it can; the one it cannot keeps the executor.
+            Err(error) if source.recovery => {
+                tracing::error!(repository = %repository.name, %error, "recovery: repository not resumed");
+                boot.session
+                    .unavailable
+                    .push(UnavailableRoot::of(&repository, true));
+            }
+            Err(RepositoryError::StoreUnfit(gap)) => {
+                return Err(BootError::StoreUnfit(format!(
+                    "repository {}: {gap}",
+                    repository.name
+                )));
+            }
+            Err(error) => {
+                return Err(BootError::config(format!(
+                    "repository {}: {error}",
+                    repository.name
+                )));
+            }
+        }
+    }
+    boot.session.opener = Some(opener);
+    Ok(boot)
+}
+
+/// What the plan says of every root it names.
+#[derive(Debug, Clone)]
+pub(crate) struct PlanTerms {
+    /// The highest section format the registrar reads.
+    pub(crate) manifest_format: u32,
+    /// The manifest features it reads.
+    pub(crate) manifest_features: Vec<String>,
+    /// The launch the session token was issued for.
+    pub(crate) executor: Option<String>,
+}
+
+impl PlanTerms {
+    pub(crate) fn of(plan: &PlanGetResponse) -> Self {
+        Self {
+            manifest_format: plan.manifest_format,
+            manifest_features: plan.manifest_features.clone(),
+            executor: plan.executor.clone(),
+        }
+    }
+}
+
+/// Whether the main root is no repository (ADR-0016): its head says so, and without one, whether
+/// the plan puts the session's repositories under it (`nested`).
+pub(crate) fn plain_root(head: Option<&HeadInfo>, nested: bool) -> bool {
+    head.map_or(nested, |h| h.manifest.sections.git.is_absent())
+}
+
+/// Where a root's objects are fetched from and shipped to: `direct`, or presigned URLs minted for
+/// its worktree and epoch (GETs from the plan's).
+pub(crate) fn sink_for(
+    registrar: &Arc<dyn Registrar>,
+    direct: Option<&Arc<dyn BlobSink>>,
+    source: &CaptureSourceConfig,
+    worktree_id: &str,
+    epoch: u64,
+    get_urls: &BTreeMap<String, String>,
+) -> Result<(Arc<dyn BlobSink>, Option<SharedMinter>), BootError> {
+    if let Some(sink) = direct {
+        return Ok((Arc::clone(sink), None));
+    }
+    let minter = Arc::new(RegistrarMinter::new(
+        Arc::clone(registrar),
+        worktree_id,
+        epoch,
+        get_urls.clone(),
+    ));
+    let sink = PresignedHttp::with_transport(
+        Box::new(minter.clone()),
+        OBJECT_TIMEOUT,
+        // Built again rather than threaded through every `boot_from` caller: two small reads of
+        // the same bundles, once per root.
+        &transport_of(source)?,
+    );
+    Ok((Arc::new(sink), Some(minter)))
+}
+
+/// One capture root to bring up.
+pub(crate) struct RootSpec<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) worktree_id: &'a str,
+    pub(crate) epoch: u64,
+    pub(crate) head: Option<&'a HeadInfo>,
+    pub(crate) remotes: &'a [PlanRemote],
+    /// The main root's; a repository captures none.
+    pub(crate) harness_home: Option<PathBuf>,
+    /// The root is no repository ([`plain_root`]).
+    pub(crate) plain: bool,
+    /// Keep what is on the disk as the chain's next capture, unless its own staging continues
+    /// the chain already.
+    pub(crate) adopt: bool,
+    /// Roots under this one other engines capture.
+    pub(crate) excluded: ExcludedRoots,
+    /// The watches the daemon's engines hold together.
+    pub(crate) watches: WatchLedger,
+}
+
+/// Bring one root up: resume the disk when its staging continues the chain, adopt it, or
+/// materialize the head over it; then open its engine. The main root and every repository of the
+/// session come up through here.
+pub(crate) fn open_root(
+    spec: RootSpec<'_>,
+    terms: &PlanTerms,
+    registrar: &Arc<dyn Registrar>,
+    sink: Arc<dyn BlobSink>,
+    minter: Option<SharedMinter>,
+    source: &CaptureSourceConfig,
+    workspace_root: &Path,
+) -> Result<CaptureBoot, BootError> {
+    let mut config = CaptureConfig::new(spec.worktree_id, spec.epoch, spec.root);
+    config.harness_home = spec.harness_home.clone();
+    config.plain = spec.plain;
+    config.excluded = spec.excluded.clone();
+    config.watches = spec.watches.clone();
     config.owners = source.owners.clone();
     // The executor a completed final flush is sealed under: the launch the session token was
     // issued for, as the plan names it (cross-repo decision 5), and nothing else — not the
     // workspace id this daemon was started as, which names a runtime resource, not a launch.
-    config.executor = plan.executor.clone();
+    config.executor = terms.executor.clone();
     if config.executor.is_none() {
         tracing::warn!(
             "plan.get names no executor: a completed final flush is not sealed on the chain, \
@@ -474,19 +705,19 @@ fn boot_waiting(
         );
     }
     // Dir packs only for a registrar that reads them; either format materializes here.
-    config.dir_format = DirFormat::for_registrar(plan.manifest_format);
+    config.dir_format = DirFormat::for_registrar(terms.manifest_format);
     // The git section's trees in their own fields (and the raw tree beside them) only for a
     // registrar that reads them; for one that does not, the trees ride `refs` as before. A
     // store that does not read every feature this build writes cannot hold what a capture
     // holds: captures still ship (crash protection), but no final flush over it is complete or
     // sealed (decision 12; review 2026-09-28, fourth pass, #7).
-    config.set_store_features(&plan.manifest_features);
+    config.set_store_features(&terms.manifest_features);
     // And the repository the writers get: a SHA-256 or reftable one — the head's, or the one
     // already on this disk — needs the store to read `object_format` or `ref_format`. Refused
     // here, before anything runs, rather than by the final flush after the writers' work
     // (review 2026-09-28, tenth pass).
-    let head_git = plan.head.as_ref().map(|h| &h.manifest.sections.git);
-    if let Some(gap) = config.admission_gap(head_git, working_directory) {
+    let head_git = spec.head.map(|h| &h.manifest.sections.git);
+    if let Some(gap) = config.admission_gap(head_git, spec.root) {
         // No writer admission without full fidelity (decision 16; review 2026-09-28, fifth
         // pass, #5): every capture over such a store — the periodic ones a hard crash would be
         // picked up from, not only the final one — restores less than the disk held, so no user
@@ -512,7 +743,7 @@ fn boot_waiting(
     config.watch.raise_limit = source.raise_inotify_limit;
     let layout = SourceLayout {
         workspace_root: workspace_root.to_path_buf(),
-        working_directory: working_directory.to_path_buf(),
+        working_directory: spec.root.to_path_buf(),
         staging_dir: config.staging_dir(),
     };
 
@@ -526,14 +757,14 @@ fn boot_waiting(
             if let Err(error) = sealant_capture::owners::apply_default_acl(&dirs, owners.gid) {
                 tracing::warn!(%error, "owner map: no default ACL on the toolchain directories");
             }
-        } else {
-            prepare_shared_group(owners, working_directory)?;
+        } else if !spec.adopt {
+            prepare_shared_group(owners, spec.root)?;
         }
     }
     // A daemon restarting on its own disk finds it at or past the head: staged captures not
     // shipped yet, and whatever changed after the last snap. Materializing the head over it
     // would take that work back, so the disk is left as it is and the queue resumes.
-    let pickup = CaptureEngine::pickup(&config, plan.head.as_ref().map(|h| h.capture_id.as_str()))
+    let pickup = CaptureEngine::pickup(&config, spec.head.map(|h| h.capture_id.as_str()))
         .map_err(|error| BootError::config(format!("capture staging: {error}")))?;
     let mut resumed = matches!(pickup, Pickup::Resume { .. });
     // A recovery boot restores nothing: the disk holds work no registered capture has, and a
@@ -545,21 +776,24 @@ fn boot_waiting(
     // two captures can share one and differ in refs, index, bulk or metadata, and recovering a
     // stale disk against a head that moved on would register its old state as the successor
     // (review 2026-09-28 #22).
-    if source.recovery && !resumed {
+    // A repository the plan says to adopt that no engine captured yet: the disk is what the chain
+    // continues with, whatever its head holds.
+    let adopted = spec.adopt && !resumed;
+    if source.recovery && !resumed && !adopted {
         let materialized = DiskState::load(&config.staging_dir().join("index")).capture;
-        let holds_head = match (&plan.head, &materialized) {
+        let holds_head = match (spec.head, &materialized) {
             (Some(head), Some(disk)) => {
                 let bound = disk.capture_id == head.capture_id
-                    && disk.executor == plan.executor
-                    && disk.epoch <= epoch;
+                    && disk.executor == terms.executor
+                    && disk.epoch <= spec.epoch;
                 if !bound {
                     tracing::error!(
                         disk_capture = %disk.capture_id,
                         disk_epoch = disk.epoch,
                         disk_executor = ?disk.executor,
                         head_capture = %head.capture_id,
-                        plan_epoch = epoch,
-                        plan_executor = ?plan.executor,
+                        plan_epoch = spec.epoch,
+                        plan_executor = ?terms.executor,
                         "recovery: the disk's materialize is not this plan's head under this \
                          executor and lease"
                     );
@@ -567,7 +801,9 @@ fn boot_waiting(
                 bound
             }
             (Some(_), None) => false,
-            (None, _) => working_directory.join(".git").exists(),
+            // A plain root has no repository to tell by: this daemon's staging does.
+            (None, _) if spec.plain => config.staging_dir().exists(),
+            (None, _) => spec.root.join(".git").exists(),
         };
         if !holds_head {
             return Err(BootError::config(format!(
@@ -575,7 +811,7 @@ fn boot_waiting(
                  that continues it, and no completed materialize of exactly that capture under \
                  this executor and lease); refusing to materialize over it or to capture it — \
                  the disk is left as it is",
-                working_directory.display()
+                spec.root.display()
             )));
         }
         tracing::warn!(
@@ -603,22 +839,22 @@ fn boot_waiting(
     }
     // Whether the head restored a session's own `.git/config` (a base carries none).
     let mut captured_config = false;
-    let previous = match &plan.head {
-        Some(head) if resumed => {
+    let previous = match spec.head {
+        Some(head) if resumed || adopted => {
             let manifest = Materializer::new(
                 sink.as_ref(),
-                MaterializeTargets::new(working_directory, source.harness_home.clone()),
+                MaterializeTargets::new(spec.root, spec.harness_home.clone()),
             )
             .fetch_manifest(&head.manifest_key, &head.capture_id)
             .map_err(|error| BootError::config(format!("capture head manifest: {error}")))?;
             Some(manifest)
         }
-        None if resumed => None,
+        None if resumed || adopted => None,
         Some(head) => {
-            let mut targets =
-                MaterializeTargets::new(working_directory, source.harness_home.clone());
+            let mut targets = MaterializeTargets::new(spec.root, spec.harness_home.clone());
             targets.bulk_dirs = config.bulk_dirs.clone();
             targets.owners = source.owners.clone();
+            targets.excluded = spec.excluded.clone();
             let materializer = Materializer::new(sink.as_ref(), targets);
             let mut manifest = materializer
                 .fetch_manifest(&head.manifest_key, &head.capture_id)
@@ -653,53 +889,28 @@ fn boot_waiting(
                 &config.staging_dir().join("index"),
                 MaterializedCapture {
                     capture_id: head.capture_id.clone(),
-                    epoch,
-                    executor: plan.executor.clone(),
+                    epoch: spec.epoch,
+                    executor: terms.executor.clone(),
                 },
             )
             .map_err(|error| BootError::config(format!("capture materialize record: {error}")))?;
             Some(manifest)
         }
+        // An empty chain of a plain root: the directory is the workspace.
+        None if spec.plain => {
+            std::fs::create_dir_all(spec.root)
+                .map_err(|e| BootError::io_path("mkdir -p", spec.root, e))?;
+            None
+        }
         None => {
             // An empty chain: the session was created without a base capture. Start from an
             // empty repository so the harness has a workspace; the first capture is capture 0.
             tracing::warn!("capture chain is empty; starting from an empty repository");
-            GitRepo::init(working_directory)
+            GitRepo::init(spec.root)
                 .map_err(|error| BootError::config(format!("git init: {error}")))?;
             None
         }
     };
-
-    // A standby holds nothing of any session until a claim or a writer is admitted: said on
-    // the disk before any user code can run, so a final flush or a recovery boot before either
-    // finds nothing to save (Docker end to end, round 8, F7; [`crate::unclaimed`]). A standby
-    // is what its launch declares: the plan's executor is a `standby:` launch, and the launcher
-    // named no worktree (the channel chose the placeholder). Nothing else is — a session's boot
-    // may name no worktree too, and its harness writes its work. Only on the disk's first boot:
-    // a restart keeps the marker it has, or has none because a claim or a writer removed it.
-    if first_boot
-        && source.worktree_id.is_none()
-        && plan
-            .executor
-            .as_deref()
-            .is_some_and(crate::unclaimed::is_standby_launch)
-        && !source.recovery
-        && !resumed
-    {
-        crate::unclaimed::record(
-            &layout.staging_dir,
-            &crate::unclaimed::Placeholder {
-                worktree_id: worktree_id.clone(),
-                epoch,
-                launch: plan.executor.clone(),
-            },
-        )
-        .map_err(|error| BootError::config(format!("capture unclaimed marker: {error}")))?;
-    }
-
-    // Content beside the worktree (Mend's folders and reference repositories): outside the
-    // worktree, so it is laid down after the head and never enters a capture.
-    sources::apply(sink.as_ref(), &plan.sources, &layout)?;
 
     // The plan's remotes seed a base only: a repository built here from an empty chain, or
     // from a capture that carries no `.git/config` (Mend's capture 0). A capture that carries
@@ -708,13 +919,13 @@ fn boot_waiting(
     // resumed as it is — a restart, a recovery boot — keeps its configuration byte for byte:
     // the user may have changed a remote since the last capture, and only the next capture may
     // save it (review 2026-09-28 #13).
-    if !resumed && !captured_config {
-        remotes::apply(working_directory, &plan.remotes)?;
+    if !resumed && !adopted && !captured_config && !spec.plain {
+        remotes::apply(spec.root, spec.remotes)?;
     }
 
     // A resumed disk's repository holds objects no registered capture carries yet: its tips are
     // not the chain's, and the engine keeps the ones it staged under this identity.
-    let seeded = previous.is_some() && !resumed;
+    let seeded = previous.is_some() && !resumed && !adopted;
     let mut engine = CaptureEngine::open(config, previous)
         .map_err(|error| BootError::config(format!("capture engine: {error}")))?;
     if seeded {
@@ -725,12 +936,16 @@ fn boot_waiting(
     Ok(CaptureBoot {
         engine,
         sink,
-        registrar,
+        registrar: Arc::clone(registrar),
         minter,
-        worktree_id,
-        epoch,
+        worktree_id: spec.worktree_id.to_owned(),
+        epoch: spec.epoch,
         layout,
         resumed,
+        session: SessionRoots {
+            adopted,
+            ..SessionRoots::default()
+        },
     })
 }
 

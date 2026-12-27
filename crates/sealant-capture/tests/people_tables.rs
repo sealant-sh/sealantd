@@ -176,6 +176,7 @@ fn a_person_s_saved_directory_is_captured_and_restored_without_a_login() {
         harness_home: Some(fx.home.clone()),
         bulk_dirs: config.bulk_dirs.clone(),
         staging_dir: config.staging_dir(),
+        excluded: Default::default(),
     };
     let listing = roots
         .workspace_listing(&GitRepo::open(&fx.root).unwrap(), &[])

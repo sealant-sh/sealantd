@@ -33,7 +33,7 @@ use crate::pack::{MAX_PACK_BYTES, PackBuilder, PackError, PackReader};
 use crate::position::Observer;
 use crate::registrar::RegisterRequest;
 use crate::registrar::Registrar;
-use crate::roots::ClassRoots;
+use crate::roots::{ClassRoots, ExcludedRoots};
 use crate::ship::{
     DutyCycle, MultipartConfig, QueueEntry, Restage, ShipError, Shipper, Staging, Upload,
 };
@@ -238,6 +238,14 @@ pub struct CaptureConfig {
     /// ([`crate::index::NARROW_NS`]). Every capture records such a time exactly; a final snap
     /// over one fails without this (`unreadable`), and a disk with none needs nothing.
     pub reads_wide_times: bool,
+    /// The root is no repository (a plain workspace root holding repository roots, ADR-0016):
+    /// a capture's git section names nothing ([`GitSection::absent`]) and its workspace class
+    /// holds every file under the root but the bulk directories and [`Self::excluded`].
+    pub plain: bool,
+    /// Capture roots under this one, each captured by an engine of its own.
+    pub excluded: ExcludedRoots,
+    /// The inotify watches every engine of this daemon holds, one budget for all of them.
+    pub watches: crate::watch::WatchLedger,
 }
 
 /// The manifest features written only for what one repository or disk holds — a repository
@@ -297,6 +305,9 @@ impl CaptureConfig {
             reads_object_format: true,
             reads_ref_format: true,
             reads_wide_times: true,
+            plain: false,
+            excluded: ExcludedRoots::default(),
+            watches: crate::watch::WatchLedger::default(),
         }
     }
 
@@ -316,7 +327,11 @@ impl CaptureConfig {
         // admits writers over, [`Self::repository_gap`]).
         self.unread_features = crate::registrar::MANIFEST_FEATURES
             .iter()
-            .filter(|f| !PER_REPOSITORY_FEATURES.contains(f) && !reads.iter().any(|r| r == *f))
+            .filter(|f| {
+                !PER_REPOSITORY_FEATURES.contains(f)
+                    && **f != crate::registrar::REPOSITORIES_FEATURE
+                    && !reads.iter().any(|r| r == *f)
+            })
             .map(|f| (*f).to_owned())
             .collect();
     }
@@ -378,7 +393,8 @@ impl CaptureConfig {
         {
             gaps.push(format!("the chain head: {gap}"));
         }
-        if disk.join(".git").exists() {
+        // A `.git` in a plain root is files like any other, whatever its formats.
+        if !self.plain && disk.join(".git").exists() {
             let formats = GitRepo::open(disk)
                 .and_then(|repo| Ok((repo.object_format()?, repo.ref_format()?)));
             match formats {
@@ -964,8 +980,8 @@ fn is_tree_file(name: &str) -> bool {
     name.strip_prefix("tree-").is_some_and(is_pack_file)
 }
 
-/// Worktree-relative paths the git section never indexes: the daemon directory and the staging
-/// directory when it lies elsewhere under the root.
+/// Worktree-relative paths the git section never indexes: the daemon directory, the staging
+/// directory when it lies elsewhere under the root, and the capture roots of other engines.
 fn daemon_excludes(config: &CaptureConfig) -> Vec<String> {
     let mut excludes = vec![DAEMON_DIR.to_owned()];
     if let Ok(rel) = config.staging_dir().strip_prefix(&config.root) {
@@ -978,6 +994,7 @@ fn daemon_excludes(config: &CaptureConfig) -> Vec<String> {
             excludes.push(rel);
         }
     }
+    excludes.extend(config.excluded.relative_to(&config.root));
     excludes
 }
 
@@ -994,8 +1011,7 @@ fn daemon_excludes(config: &CaptureConfig) -> Vec<String> {
 ///   worktree's, and the top-level git directory and its linked worktrees' administrative
 ///   directories are the git section's.
 fn nested_repositories(
-    repo: &GitRepo,
-    workspace: &Path,
+    scope: gitpack::CaptureScope<'_>,
     listing: &Listing,
     prefixes: &[&str],
     worktree_heads: &[PathBuf],
@@ -1011,7 +1027,7 @@ fn nested_repositories(
             if !dir_key.split('/').any(|c| c == ".git")
                 && let Some(dir) = src.abs.parent()
             {
-                let storage = gitpack::nested_storage(repo, workspace, dir);
+                let storage = gitpack::nested_storage(scope, dir);
                 found.push((format!("{prefix}{dir_key}"), dir.to_path_buf(), storage));
             }
             continue;
@@ -1033,7 +1049,7 @@ fn nested_repositories(
         let Some(rel) = head.parent().filter(|rel| !rel.as_os_str().is_empty()) else {
             continue;
         };
-        let dir = workspace.join(rel);
+        let dir = scope.workspace.join(rel);
         if gitpack::is_git_directory(&dir) {
             git_dirs.push((index::rel_key(rel), dir));
         }
@@ -1041,11 +1057,26 @@ fn nested_repositories(
     let mut seen = std::collections::BTreeSet::new();
     for (key, dir) in git_dirs {
         if seen.insert(fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
-            let storage = gitpack::git_dir_storage(repo, workspace, &dir, None);
+            let storage = gitpack::git_dir_storage(scope, &dir, None);
             found.push((key, dir, storage));
         }
     }
     found
+}
+
+/// Keep [`daemon_excludes`] out of the user's index through the repository's local excludes; a
+/// plain root has no index.
+fn exclude_locally(config: &CaptureConfig) {
+    if config.plain {
+        return;
+    }
+    if let Ok(repo) = GitRepo::open(&config.root) {
+        for e in daemon_excludes(config) {
+            if let Err(error) = repo.exclude_locally(&format!("/{e}/")) {
+                tracing::warn!(%error, exclude = %e, "could not add the local git exclude");
+            }
+        }
+    }
 }
 
 impl CaptureEngine {
@@ -1065,13 +1096,7 @@ impl CaptureEngine {
         // Staging sits inside the worktree: keep it out of the user's index (an agent's or a
         // checkpoint's `git add -A`) through the repository's local excludes, never the user's
         // `.gitignore`. A root that is not a repository yet gets the entry when materialized.
-        if let Ok(repo) = GitRepo::open(&config.root) {
-            for e in daemon_excludes(&config) {
-                if let Err(error) = repo.exclude_locally(&format!("/{e}/")) {
-                    tracing::warn!(%error, exclude = %e, "could not add the local git exclude");
-                }
-            }
-        }
+        exclude_locally(&config);
         let index_dir = staging.index_dir();
         let workspace_index = TreeIndex::load(&index_dir.join("workspace.json"));
         let bulk_index = TreeIndex::load(&index_dir.join("bulk.json"));
@@ -1367,6 +1392,11 @@ impl CaptureEngine {
     /// materialize and this call, a tracked file the head lacked) ships with the next pack.
     /// Call once at pickup; never on a root whose objects did not come from the chain.
     pub fn seed_tips_from_repo(&mut self) -> Result<(), EngineError> {
+        if self.config.plain {
+            self.last_tips.clear();
+            self.persist()?;
+            return Ok(());
+        }
         let repo = GitRepo::open(&self.config.root)?;
         self.last_tips = gitpack::stored_tips(&repo)?;
         self.persist()?;
@@ -1436,6 +1466,7 @@ impl CaptureEngine {
         targets.staging_dir = self.config.staging_dir();
         targets.bulk_dirs = self.config.bulk_dirs.clone();
         targets.owners = self.config.owners.clone();
+        targets.excluded = self.config.excluded.clone();
         targets
     }
 
@@ -1459,6 +1490,23 @@ impl CaptureEngine {
         let report = result?;
         saved?;
         Ok(report)
+    }
+
+    /// Whether the root is a plain one from the next snap on ([`CaptureConfig::plain`]): a
+    /// re-plan's head says which.
+    pub fn set_plain(&mut self, plain: bool) {
+        self.config.plain = plain;
+    }
+
+    /// The capture roots under this one other engines capture now ([`CaptureConfig::excluded`]);
+    /// `true` when that changed. The caller has both classes snapped then: what an earlier
+    /// capture held there is no longer this root's.
+    pub fn set_excluded(&mut self, roots: Vec<PathBuf>) -> bool {
+        let changed = self.config.excluded.set(roots);
+        if changed {
+            exclude_locally(&self.config);
+        }
+        changed
     }
 
     /// Write dir objects as `format` from the next snap on (a re-plan names a registrar that
@@ -1641,6 +1689,7 @@ impl CaptureEngine {
             harness_home: self.config.harness_home.clone(),
             bulk_dirs: self.config.bulk_dirs.clone(),
             staging_dir: self.config.staging_dir(),
+            excluded: self.config.excluded.clone(),
         }
     }
 
@@ -2560,6 +2609,9 @@ impl CaptureEngine {
         let objects = self.staging.objects_dir();
 
         let mut sections = match req.class {
+            Class::Small if self.config.plain => {
+                self.plain_sections(req, &mut uploads, &mut stats, preempt)?
+            }
             Class::Small => {
                 let repo = GitRepo::open(&self.config.root)?;
                 let mut previous_tips = self
@@ -2717,8 +2769,11 @@ impl CaptureEngine {
                 // eleventh pass, #1).
                 let worktree_heads = repo.head_files()?;
                 for (key, dir, storage) in nested_repositories(
-                    &repo,
-                    &self.config.root,
+                    gitpack::CaptureScope {
+                        top: Some(&repo),
+                        workspace: &self.config.root,
+                        excluded: &self.config.excluded,
+                    },
                     &listing,
                     &["tree/", ".git/"],
                     &worktree_heads,
@@ -3081,22 +3136,29 @@ impl CaptureEngine {
                 // carried as files: this class cannot join what it borrows from the top-level
                 // store to the git section, and nothing carries storage outside the workspace
                 // (review 2026-09-28, tenth pass, #2; decision 29).
-                if let Ok(repo) = GitRepo::open(&self.config.root) {
-                    let shared: Vec<String> =
-                        nested_repositories(&repo, &self.config.root, &listing, &[""], &[])
-                            .into_iter()
-                            .filter_map(|(key, _, storage)| match storage {
-                                gitpack::NestedStorage::Carried
-                                | gitpack::NestedStorage::TopWorktree => None,
-                                gitpack::NestedStorage::BorrowsTop => Some(format!(
-                                    "{key}: it borrows objects from the top-level object store, \
+                let repo = (!self.config.plain)
+                    .then(|| GitRepo::open(&self.config.root).ok())
+                    .flatten();
+                if repo.is_some() || self.config.plain {
+                    let scope = gitpack::CaptureScope {
+                        top: repo.as_ref(),
+                        workspace: &self.config.root,
+                        excluded: &self.config.excluded,
+                    };
+                    let shared: Vec<String> = nested_repositories(scope, &listing, &[""], &[])
+                        .into_iter()
+                        .filter_map(|(key, _, storage)| match storage {
+                            gitpack::NestedStorage::Carried
+                            | gitpack::NestedStorage::TopWorktree => None,
+                            gitpack::NestedStorage::BorrowsTop => Some(format!(
+                                "{key}: it borrows objects from the top-level object store, \
                                      which a bulk capture does not join to the git section"
-                                )),
-                                gitpack::NestedStorage::Unrepresentable(why) => {
-                                    Some(format!("{key}: {why}"))
-                                }
-                            })
-                            .collect();
+                            )),
+                            gitpack::NestedStorage::Unrepresentable(why) => {
+                                Some(format!("{key}: {why}"))
+                            }
+                        })
+                        .collect();
                     if !shared.is_empty() {
                         let gap = format!(
                             "{} nested repositor{} under a bulk directory keep git state a \
@@ -3443,6 +3505,103 @@ impl CaptureEngine {
             stats,
             unchanged: false,
         })))
+    }
+
+    /// The small class of a plain root ([`CaptureConfig::plain`]): no git section, and every
+    /// file of the workspace class with its mode and mtime in the dir objects. There is no tree
+    /// for a metadata overlay to describe, so what only the overlay can record — an inode the
+    /// workspace and the bulk class both name — fails a final snap, as everything a capture
+    /// would silently drop does.
+    fn plain_sections(
+        &mut self,
+        req: SnapRequest,
+        uploads: &mut Vec<Upload>,
+        stats: &mut SnapStats,
+        preempt: &dyn Fn() -> bool,
+    ) -> Result<Sections, EngineError> {
+        let strict = req.kind == CaptureKind::Final;
+        let listing = self.roots().plain_listing();
+        let mut gaps: Vec<String> = Vec::new();
+        let scope = gitpack::CaptureScope {
+            top: None,
+            workspace: &self.config.root,
+            excluded: &self.config.excluded,
+        };
+        for (key, _, storage) in nested_repositories(scope, &listing, &["tree/"], &[]) {
+            if let gitpack::NestedStorage::Unrepresentable(why) = storage {
+                gaps.push(format!(
+                    "{key}: a nested repository keeps git state a capture of the workspace cannot \
+                     bring back: {why}"
+                ));
+            }
+        }
+        let multi = multi_named_symlinks(&listing);
+        if !multi.is_empty() {
+            gaps.push(multi_named_error(&multi));
+        }
+        let (across, outside, deferred) = self.cross_links(&[], &listing);
+        self.shared_outside = outside;
+        self.links_deferred = deferred;
+        for group in &across {
+            gaps.push(format!(
+                "one file has names in the workspace and the bulk class, which a root without a \
+                 repository does not record: {}",
+                group
+                    .iter()
+                    .map(|m| m.member.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !gaps.is_empty() {
+            let gap = gaps.join("; ");
+            if strict {
+                return Err(io::Error::other(gap).into());
+            }
+            tracing::warn!(%gap, "a final flush over them is not complete");
+        }
+        self.linked = Some((
+            Class::Small,
+            listing
+                .entries
+                .values()
+                .filter_map(|src| LinkedName::of(&src.abs, &src.meta))
+                .collect(),
+        ));
+        let Some(built) = self.build_class(
+            &listing,
+            Class::Small,
+            &[],
+            uploads,
+            stats,
+            preempt,
+            strict,
+            Vec::new(),
+        )?
+        else {
+            return Err(io::Error::other("small-class build yielded").into());
+        };
+        self.last_tips.clear();
+        self.last_meta = None;
+        self.repair_git = None;
+        let previous = self.previous.as_ref().map(|p| &p.manifest.sections);
+        Ok(Sections {
+            git: GitSection::absent(),
+            workspace: WorkspaceSection {
+                root: built.root,
+                packs: built.packs,
+                format: built.format,
+                dir_packs: built.dir_packs,
+                worktree_meta: None,
+                root_links: listing
+                    .root_links
+                    .iter()
+                    .map(|(root, link)| (root.clone(), crate::tree::key_of(link).into_owned()))
+                    .collect(),
+            },
+            bulk: previous.map_or(BulkState::pending(), |s| s.bulk.clone()),
+            other_bulk: previous.map(|s| s.other_bulk.clone()).unwrap_or_default(),
+        })
     }
 
     /// Whether the last small snap's worktree metadata overlay depends on the bulk index: it

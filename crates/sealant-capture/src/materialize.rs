@@ -66,7 +66,7 @@ use crate::manifest::{
 };
 use crate::owners::{self, OwnerMap};
 use crate::pack::{PackError, PackReader};
-use crate::roots::ClassRoots;
+use crate::roots::{ClassRoots, ExcludedRoots};
 use crate::sink::{BlobSink, SinkError};
 use crate::tree::{DirEntry, DirObject, EntryKind};
 use crate::worktree_meta::{self, LinkClass, MetaDocument, MetaError, MetaScope};
@@ -247,6 +247,9 @@ pub struct MaterializeTargets {
     /// Who owns what the restore writes, and the group bits it adds ([`crate::owners`]);
     /// `None` restores as before: root's, at the recorded modes.
     pub owners: Option<OwnerMap>,
+    /// Capture roots under this one, restored by their own engines: never written or swept, even
+    /// when the manifest (from before one was a root of its own) names files there.
+    pub excluded: ExcludedRoots,
 }
 
 impl MaterializeTargets {
@@ -266,6 +269,7 @@ impl MaterializeTargets {
                 .map(|s| (*s).to_owned())
                 .collect(),
             owners: None,
+            excluded: ExcludedRoots::default(),
         }
     }
 
@@ -275,6 +279,7 @@ impl MaterializeTargets {
             harness_home: self.harness_home.clone(),
             bulk_dirs: self.bulk_dirs.clone(),
             staging_dir: self.staging_dir.clone(),
+            excluded: self.excluded.clone(),
         }
     }
 }
@@ -658,7 +663,9 @@ impl<'a> Materializer<'a> {
             Some(meta) => Some(self.read_worktree_meta(meta, &mut report)?),
             None => None,
         };
-        if matches!(class, MaterializeClass::Git | MaterializeClass::All) {
+        // A capture of a root that is no repository (ADR-0016): there is none to make here.
+        let plain = manifest.sections.git.is_absent();
+        if !plain && matches!(class, MaterializeClass::Git | MaterializeClass::All) {
             self.materialize_git(manifest, state, &mut report)?;
         }
         if matches!(class, MaterializeClass::Workspace | MaterializeClass::All) {
@@ -668,7 +675,9 @@ impl<'a> Materializer<'a> {
             let root = self.read_dir(&dirs, &ws.root, &mut report)?;
             // A root that is not a repository (the class restored on its own) takes `.git/`
             // literally and is not swept: the sweep needs git's view of what is ignored.
-            let repo = GitRepo::open(&self.targets.root).ok();
+            let repo = (!plain)
+                .then(|| GitRepo::open(&self.targets.root).ok())
+                .flatten();
             let git_dir = repo
                 .as_ref()
                 .map_or_else(|| self.targets.root.join(".git"), |r| r.git_dir.clone());
@@ -713,6 +722,14 @@ impl<'a> Materializer<'a> {
                             owners::shared_mode(entry.mode, true)
                         }
                         _ => entry.mode,
+                    };
+                    class_roots.push((target, mode, entry.mtime));
+                } else if plain && entry.kind == EntryKind::Dir && entry.name == "tree" {
+                    // No overlay describes a plain root: its own mode and mtime are the
+                    // class's (the worktree's, so the group's under an owner map).
+                    let mode = match &self.targets.owners {
+                        Some(_) => owners::shared_mode(entry.mode, true),
+                        None => entry.mode,
                     };
                     class_roots.push((target, mode, entry.mtime));
                 }
@@ -763,6 +780,20 @@ impl<'a> Materializer<'a> {
                     &write.planned,
                     &keep,
                     &protected,
+                    write.index,
+                    &mut report,
+                )?;
+            } else if plain {
+                let keep: Vec<PathBuf> =
+                    [Some(self.targets.root.clone()), roots.harness_home.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                Self::sweep(
+                    &roots.plain_listing(),
+                    &write.planned,
+                    &keep,
+                    &[],
                     write.index,
                     &mut report,
                 )?;
@@ -844,14 +875,22 @@ impl<'a> Materializer<'a> {
         // After every class (the workspace class restores `.git/info/exclude` as captured):
         // the daemon directory stays out of the restored tree's index before anything runs in it.
         if matches!(class, MaterializeClass::Git | MaterializeClass::All) {
-            let repo = GitRepo::open(&self.targets.root)?;
+            let repo = if plain {
+                None
+            } else {
+                Some(GitRepo::open(&self.targets.root)?)
+            };
             // The formats the git class made the repository in are the capture's, whatever the
             // other classes wrote since (a captured config, or none): re-asserted before
             // anything reads a ref — the boot's remotes and the engine's seed come next.
             let git = &manifest.sections.git;
-            repo.assert_formats(git.object_format(), git.ref_format())?;
-            repo.exclude_locally(&format!("/{DAEMON_DIR}/"))?;
-            let git_dir = repo.git_dir.clone();
+            if let Some(repo) = &repo {
+                repo.assert_formats(git.object_format(), git.ref_format())?;
+                repo.exclude_locally(&format!("/{DAEMON_DIR}/"))?;
+            }
+            let git_dir = repo
+                .as_ref()
+                .map_or_else(|| self.targets.root.join(".git"), |r| r.git_dir.clone());
             let resolve = |class: LinkClass, member: &[u8]| -> Option<PathBuf> {
                 let member = Path::new(OsStr::from_bytes(member));
                 match class {
@@ -911,10 +950,10 @@ impl<'a> Materializer<'a> {
             }
             // Last of all: restoring the other classes moved the mtimes of the directories they
             // wrote into.
-            if let Some(doc) = &meta {
-                let scope = self.meta_scope(&repo)?;
+            if let (Some(doc), Some(repo)) = (&meta, &repo) {
+                let scope = self.meta_scope(repo)?;
                 let applied =
-                    worktree_meta::apply_over(&repo, doc, &scope, &resolve, &restored, strict)?;
+                    worktree_meta::apply_over(repo, doc, &scope, &resolve, &restored, strict)?;
                 report.worktree_meta = applied.changed;
                 // A relinked name has a new inode: the class's index must say so, or the next
                 // delta would take it for changed and write it again.
@@ -1011,6 +1050,7 @@ impl<'a> Materializer<'a> {
     fn meta_scope(&self, repo: &GitRepo) -> Result<MetaScope, MaterializeError> {
         let t = &self.targets;
         let mut excludes = vec![DAEMON_DIR.to_owned()];
+        excludes.extend(t.excluded.relative_to(&t.root));
         if let Ok(rel) = t.staging_dir.strip_prefix(&t.root) {
             let rel = rel.to_string_lossy().trim_matches('/').to_owned();
             if !rel.is_empty() {
@@ -1090,7 +1130,8 @@ impl<'a> Materializer<'a> {
         }
         if let Some(tree) = git.checkout_tree_id() {
             let tree = &tree.to_owned();
-            let excludes = vec![DAEMON_DIR.to_owned()];
+            let mut excludes = vec![DAEMON_DIR.to_owned()];
+            excludes.extend(self.targets.excluded.relative_to(&self.targets.root));
             // The tree last checked out is trusted only while its objects are still here.
             let from = state.worktree_tree.clone().filter(|t| {
                 repo.existing(std::slice::from_ref(t))
@@ -1349,6 +1390,10 @@ impl<'a> Materializer<'a> {
             // the listing prunes the same paths, so capture and restore agree.
             if write.skip_credentials && is_harness_credential(&v) {
                 tracing::warn!(path = %v, "materialize: a captured harness credential is not restored");
+                continue;
+            }
+            if self.targets.excluded.holds(&path) {
+                tracing::warn!(path = %v, "materialize: a repository root of its own stands here; what an earlier capture held is not restored");
                 continue;
             }
             write.planned.insert(v.clone());

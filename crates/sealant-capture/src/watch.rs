@@ -14,7 +14,7 @@ use std::fs;
 use std::mem;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use crate::index::{
     DAEMON_DIR, Suspects, has_component_in, is_git_transient, is_harness_excluded_path, rel_key,
 };
 use crate::longpath;
+use crate::roots::ExcludedRoots;
 
 /// How many backend events wait for the watcher thread at most, by default
 /// ([`WatchPolicy::queue_events`]). An install burst queues far faster than the thread registers
@@ -152,6 +153,64 @@ pub struct WatchSpec {
     /// The multi-link files the classes hold ([`crate::aliases`]): an event on one name dirties
     /// every class holding another, and notes each for its class. `None`: names only their own.
     pub aliases: Option<Arc<Aliases>>,
+    /// Capture roots under this one, watched by their own engines ([`crate::roots`]).
+    pub excluded: ExcludedRoots,
+    /// The root is no repository: it has no git directory to watch.
+    pub plain: bool,
+    /// The watches every engine of this daemon holds, one budget for all of them.
+    pub ledger: WatchLedger,
+}
+
+/// The inotify watches the capture engines of one daemon hold together: they spend one user's
+/// quota, so [`WatchPolicy::budget`] bounds their sum. First come, first served: the main root
+/// starts first, and a repository whose watches do not fit in what is left polls, rather than
+/// push the main root to polling (ADR-0016, open question 1).
+#[derive(Debug, Clone, Default)]
+pub struct WatchLedger(Arc<AtomicUsize>);
+
+impl WatchLedger {
+    /// Watches held by every engine.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One watcher's part of a [`WatchLedger`]; given back when it is dropped.
+#[derive(Debug)]
+struct WatchShare {
+    ledger: WatchLedger,
+    mine: usize,
+}
+
+impl WatchShare {
+    fn new(ledger: WatchLedger) -> Self {
+        Self { ledger, mine: 0 }
+    }
+
+    /// Watches the other engines hold.
+    fn others(&self) -> usize {
+        self.ledger.held().saturating_sub(self.mine)
+    }
+
+    fn hold(&mut self, watches: usize) {
+        if watches >= self.mine {
+            self.ledger
+                .0
+                .fetch_add(watches - self.mine, Ordering::SeqCst);
+        } else {
+            self.ledger
+                .0
+                .fetch_sub(self.mine - watches, Ordering::SeqCst);
+        }
+        self.mine = watches;
+    }
+}
+
+impl Drop for WatchShare {
+    fn drop(&mut self) {
+        self.hold(0);
+    }
 }
 
 /// The result of starting the watcher: which class is watched and the handle keeping it alive.
@@ -306,11 +365,14 @@ struct Policy {
     capture_bulk: bool,
     invalidations: Option<Arc<Invalidations>>,
     aliases: Option<Arc<Aliases>>,
+    excluded: ExcludedRoots,
 }
 
 impl Policy {
     fn new(spec: &WatchSpec) -> Self {
-        let git_dirs = GitRepo::open(&spec.root)
+        let git_dirs = (!spec.plain)
+            .then(|| GitRepo::open(&spec.root).ok())
+            .flatten()
             .map(|r| {
                 let mut v = vec![r.git_dir.clone()];
                 if r.common_dir != r.git_dir {
@@ -329,6 +391,7 @@ impl Policy {
             capture_bulk: spec.capture_bulk,
             invalidations: spec.invalidations.clone(),
             aliases: spec.aliases.clone(),
+            excluded: spec.excluded.clone(),
         }
     }
 
@@ -344,8 +407,11 @@ impl Policy {
         is_git_transient(&rel)
     }
 
+    /// The daemon's own paths, and the other capture roots under this one.
     fn is_daemon(&self, abs: &Path) -> bool {
-        abs.starts_with(&self.staging_dir) || abs.starts_with(&self.daemon_dir)
+        abs.starts_with(&self.staging_dir)
+            || abs.starts_with(&self.daemon_dir)
+            || self.excluded.holds(abs)
     }
 
     /// The class an event on `abs` dirties, or `None` when the policy excludes the path.
@@ -687,12 +753,15 @@ pub fn start(
 
     let small_dirs = count_dirs(&small_roots, &small_prune);
     let bulk_dirs = count_dirs(&bulk_roots, &bulk_prune);
-    let mut budget = budget_of(&spec.policy);
+    let mut share = WatchShare::new(spec.ledger.clone());
+    let mut budget = budget_of(&spec.policy).saturating_sub(share.others());
     let needed = small_dirs + bulk_dirs;
     if needed > budget && spec.policy.raise_limit && spec.policy.budget.is_none() {
-        match raise_max_user_watches(u64::try_from(needed * 2).unwrap_or(u64::MAX)) {
+        match raise_max_user_watches(
+            u64::try_from((needed + share.others()) * 2).unwrap_or(u64::MAX),
+        ) {
             Ok(true) => {
-                budget = budget_of(&spec.policy);
+                budget = budget_of(&spec.policy).saturating_sub(share.others());
                 tracing::info!(budget, needed, "raised fs.inotify.max_user_watches");
             }
             Ok(false) => {}
@@ -773,6 +842,7 @@ pub fn start(
         }
     }
     let watches = registry.len();
+    share.hold(watches);
     tracing::info!(
         watches,
         through_descriptors = registry.by_fd.len(),
@@ -795,7 +865,8 @@ pub fn start(
     let mut state = WatchState {
         registry,
         watch_bulk,
-        budget,
+        budget: budget_of(&spec.policy),
+        share,
         unwatched,
         retry: Retry::new(),
     };
@@ -824,6 +895,7 @@ pub fn start(
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 retry_unwatched(&policy, &worker_slot, &mut state, &on_signal);
+                state.share.hold(state.registry.len());
             }
         })
         .map_err(|e| notify::Error::io(e).add_path(spec.root.clone()))?;
@@ -847,8 +919,10 @@ struct WatchState {
     /// not be watched no longer turns this off: it is retried ([`Unwatched`]), and the rest of
     /// the class stays watched.
     watch_bulk: bool,
-    /// Watches this executor may register.
+    /// Watches the capture engines of this executor may register together.
     budget: usize,
+    /// What this watcher holds of them.
+    share: WatchShare,
     /// Directories that could not be watched, per class, retried on [`Retry`]'s schedule.
     unwatched: Unwatched,
     retry: Retry,
@@ -955,7 +1029,9 @@ fn retry_unwatched(
             .iter()
             .filter(|d| !state.registry.watched.contains(*d))
             .count();
-        if class == Class::Bulk && state.registry.len() + needed > state.budget {
+        if class == Class::Bulk
+            && state.registry.len() + state.share.others() + needed > state.budget
+        {
             state.unwatched.add(class, vec![dir]);
             continue;
         }
@@ -1089,7 +1165,7 @@ fn watch_new_bulk(
         .iter()
         .filter(|d| !state.registry.watched.contains(*d))
         .count();
-    if state.registry.len() + needed > state.budget {
+    if state.registry.len() + state.share.others() + needed > state.budget {
         tracing::info!(
             dir = %dir.display(),
             needed,
@@ -1127,6 +1203,9 @@ mod tests {
             policy: WatchPolicy::default(),
             invalidations: None,
             aliases: None,
+            excluded: ExcludedRoots::default(),
+            plain: false,
+            ledger: WatchLedger::default(),
         }
     }
 
@@ -1645,5 +1724,80 @@ mod tests {
         fs::write(locked.join("inner/y.js"), "y").unwrap();
         assert!(wait_for(&rx, |s| s == ChangeSignal::Changed(Class::Bulk)));
         drop(started);
+    }
+
+    /// Wait up to `limit` for `done`.
+    fn eventually(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    }
+
+    /// A repository root under this one is its own engine's to watch, one a re-plan added while
+    /// this watcher runs included: a write there dirties nothing here.
+    #[test]
+    fn a_write_in_another_capture_root_dirties_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        for dir in ["api", "web"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let mut spec = spec(&root, None);
+        spec.plain = true;
+        spec.excluded.set(vec![root.join("api")]);
+        let signals = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&signals);
+        let started = start(
+            &spec,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+        let handle = started.handle.expect("watched");
+        spec.excluded.set(vec![root.join("api"), root.join("web")]);
+        for dir in ["api", "web"] {
+            fs::write(root.join(dir).join("f"), "x").unwrap();
+        }
+        assert!(handle.settle(Duration::from_secs(10)));
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
+        fs::write(root.join("AGENTS.md"), "x").unwrap();
+        assert!(handle.settle(Duration::from_secs(10)));
+        assert!(signals.load(Ordering::SeqCst) > 0);
+    }
+
+    /// The engines of one daemon share one budget: a repository that does not fit in what the
+    /// main root left polls, and gets its watches once the main root gave some back.
+    #[test]
+    fn the_engines_share_one_watch_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec_of = |name: &str, ledger: &WatchLedger| {
+            let root = tmp.path().join(name);
+            for dir in ["a", "b", "c"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let mut spec = spec(&root, None);
+            spec.plain = true;
+            spec.policy.budget = Some(6);
+            spec.ledger = ledger.clone();
+            spec
+        };
+        let ledger = WatchLedger::default();
+        let quiet: Arc<dyn Fn(ChangeSignal) + Send + Sync> = Arc::new(|_| {});
+        let main = start(&spec_of("main", &ledger), Arc::clone(&quiet)).unwrap();
+        assert_eq!((main.small, main.watches), (Mode::Watched, 4));
+        let sibling = spec_of("sibling", &ledger);
+        assert_eq!(
+            start(&sibling, Arc::clone(&quiet)).unwrap().small,
+            Mode::Polled
+        );
+        drop(main);
+        assert!(eventually(Duration::from_secs(10), || ledger.held() == 0));
+        assert_eq!(start(&sibling, quiet).unwrap().small, Mode::Watched);
     }
 }

@@ -19,6 +19,7 @@ mod git;
 pub mod lock;
 mod mount;
 pub(crate) mod remotes;
+pub mod repositories;
 pub(crate) mod sources;
 
 use std::path::{Path, PathBuf};

@@ -62,6 +62,7 @@ fn boot(base: &Path) -> (CaptureBoot, Arc<InMemoryRegistrar>) {
                 staging_dir: root.join(".sealantd/capture"),
             },
             resumed: false,
+            session: Default::default(),
         },
         registrar,
     )

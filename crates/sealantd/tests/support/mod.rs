@@ -61,6 +61,7 @@ pub(crate) fn boot(
                 staging_dir: root.join(".sealantd/capture"),
             },
             resumed: false,
+            session: Default::default(),
         },
         registrar,
     )

@@ -11,7 +11,8 @@ use crate::wire;
 use crate::{
     ArtifactRef, AttachMode, AttachSessionArgs, Base64Bytes, Capabilities, CaptureClass,
     CaptureClassSnaps, CaptureFlushKind, CaptureKind, CaptureMethod, CaptureMode, CaptureOverdue,
-    CapturePolicy, CaptureReplanned, CaptureStaged, CaptureStatusReport, ClientMessage,
+    CapturePolicy, CaptureReplanned, CaptureRepositoryOutcome, CaptureRepositoryReplanned,
+    CaptureRepositoryStaged, CaptureRootStatus, CaptureStaged, CaptureStatusReport, ClientMessage,
     ClockSynced, Command, CommandResult, Confidence, ControlError, ControlErrorCode,
     ControlRequest, ControlResponse, DotfilesApplied, DotfilesApplyArgs, DotfilesRepository,
     Encoding, EnvVar, EventEnvelope, EventPayload, EventsLagged, ExecAccepted, ExecArgs,
@@ -157,6 +158,12 @@ enum_pair!(
     CaptureClass,
     wire::CaptureClass,
     [Small, Bulk]
+);
+enum_pair!(
+    capture_repository_outcome,
+    CaptureRepositoryOutcome,
+    wire::CaptureRepositoryOutcome,
+    [Unchanged, Materialised, Adopted, Resumed, Stopped, Failed]
 );
 enum_pair!(
     feature,
@@ -1513,60 +1520,22 @@ impl From<CommandResult> for wire::command_result::Result {
                 capture_id: c.capture_id,
                 kind: enum_i32::<_, wire::CaptureKind>(c.kind),
                 unchanged: c.unchanged,
+                repositories: c
+                    .repositories
+                    .into_iter()
+                    .map(|r| wire::CaptureRepositoryStaged {
+                        name: r.name,
+                        path: r.path,
+                        worktree_id: r.worktree_id,
+                        n: r.n,
+                        capture_id: r.capture_id,
+                        unchanged: r.unchanged,
+                        error: r.error,
+                    })
+                    .collect(),
             }),
             CommandResult::CaptureStatus(c) => {
-                W::CaptureStatus(Box::new(wire::CaptureStatusReport {
-                    epoch: c.epoch,
-                    worktree_id: c.worktree_id,
-                    head_n: c.head_n,
-                    pending: c.pending,
-                    staged_bytes: c.staged_bytes,
-                    uploaded_objects: c.uploaded_objects,
-                    uploaded_bytes: c.uploaded_bytes,
-                    registered: c.registered,
-                    fenced: c.fenced,
-                    paused: c.paused,
-                    last_snap_unix_ms: c.last_snap_unix_ms,
-                    refused: c
-                        .refused
-                        .into_iter()
-                        .map(enum_i32::<_, wire::CaptureClass>)
-                        .collect(),
-                    pending_bulk: c.pending_bulk,
-                    pending_bytes: c.pending_bytes,
-                    complete: c.complete,
-                    incomplete_reason: c.incomplete_reason,
-                    unreadable: c.unreadable,
-                    carried: c.carried,
-                    unreadable_paths: c.unreadable_paths,
-                    register_refused: c.register_refused,
-                    register_refused_n: c.register_refused_n,
-                    register_missing: c.register_missing,
-                    register_refusals: c.register_refusals,
-                    repairing: c.repairing,
-                    bulk_building: c.bulk_building,
-                    snaps: c
-                        .snaps
-                        .into_iter()
-                        .map(|s| wire::CaptureClassSnaps {
-                            class: enum_i32::<_, wire::CaptureClass>(s.class),
-                            snaps_failed: s.snaps_failed,
-                            last_snap_error: s.last_snap_error,
-                            snap_failing_since_unix_ms: s.snap_failing_since_unix_ms,
-                        })
-                        .collect(),
-                    launch: c.launch,
-                    boot_id: c.boot_id,
-                    boot_generation: c.boot_generation,
-                    observation: c.observation,
-                    overdue: c.overdue.map(|o| wire::CaptureOverdue {
-                        step: o.step,
-                        started_unix_ms: o.started_unix_ms,
-                        running_ms: o.running_ms,
-                        bound_ms: o.bound_ms,
-                    }),
-                    owner_map: c.owner_map,
-                }))
+                W::CaptureStatus(Box::new(capture_status_to_wire(*c)))
             }
             CommandResult::LeaseEpoch(l) => W::LeaseEpoch(wire::LeaseEpochReport {
                 epoch: l.epoch,
@@ -1584,6 +1553,21 @@ impl From<CommandResult> for wire::command_result::Result {
                 bytes_skipped: r.bytes_skipped,
                 removed: r.removed,
                 unchanged: r.unchanged,
+                repositories: r
+                    .repositories
+                    .into_iter()
+                    .map(|r| wire::CaptureRepositoryReplanned {
+                        name: r.name,
+                        path: r.path,
+                        worktree_id: r.worktree_id,
+                        epoch: r.epoch,
+                        outcome: enum_i32::<_, wire::CaptureRepositoryOutcome>(r.outcome),
+                        head_n: r.head_n,
+                        head_capture_id: r.head_capture_id,
+                        error_code: r.error_code,
+                        error: r.error,
+                    })
+                    .collect(),
             }),
             CommandResult::StreamAttached(s) => W::StreamAttached(wire::StreamAttached {
                 channel_id: s.channel_id.into_inner(),
@@ -1677,61 +1661,23 @@ impl TryFrom<wire::command_result::Result> for CommandResult {
                 capture_id: c.capture_id,
                 kind: capture_kind(c.kind)?,
                 unchanged: c.unchanged,
-            }),
-            W::CaptureStatus(c) => CommandResult::CaptureStatus(Box::new(CaptureStatusReport {
-                epoch: c.epoch,
-                worktree_id: c.worktree_id,
-                head_n: c.head_n,
-                pending: c.pending,
-                staged_bytes: c.staged_bytes,
-                uploaded_objects: c.uploaded_objects,
-                uploaded_bytes: c.uploaded_bytes,
-                registered: c.registered,
-                fenced: c.fenced,
-                paused: c.paused,
-                last_snap_unix_ms: c.last_snap_unix_ms,
-                refused: c
-                    .refused
+                repositories: c
+                    .repositories
                     .into_iter()
-                    .map(capture_class)
-                    .collect::<Result<_, _>>()?,
-                pending_bulk: c.pending_bulk,
-                pending_bytes: c.pending_bytes,
-                complete: c.complete,
-                incomplete_reason: c.incomplete_reason,
-                unreadable: c.unreadable,
-                carried: c.carried,
-                unreadable_paths: c.unreadable_paths,
-                register_refused: c.register_refused,
-                register_refused_n: c.register_refused_n,
-                register_missing: c.register_missing,
-                register_refusals: c.register_refusals,
-                repairing: c.repairing,
-                bulk_building: c.bulk_building,
-                snaps: c
-                    .snaps
-                    .into_iter()
-                    .map(|s| {
-                        Ok::<_, WireError>(CaptureClassSnaps {
-                            class: capture_class(s.class)?,
-                            snaps_failed: s.snaps_failed,
-                            last_snap_error: s.last_snap_error,
-                            snap_failing_since_unix_ms: s.snap_failing_since_unix_ms,
-                        })
+                    .map(|r| CaptureRepositoryStaged {
+                        name: r.name,
+                        path: r.path,
+                        worktree_id: r.worktree_id,
+                        n: r.n,
+                        capture_id: r.capture_id,
+                        unchanged: r.unchanged,
+                        error: r.error,
                     })
-                    .collect::<Result<_, _>>()?,
-                launch: c.launch,
-                boot_id: c.boot_id,
-                boot_generation: c.boot_generation,
-                observation: c.observation,
-                overdue: c.overdue.map(|o| CaptureOverdue {
-                    step: o.step,
-                    started_unix_ms: o.started_unix_ms,
-                    running_ms: o.running_ms,
-                    bound_ms: o.bound_ms,
-                }),
-                owner_map: c.owner_map,
-            })),
+                    .collect(),
+            }),
+            W::CaptureStatus(c) => {
+                CommandResult::CaptureStatus(Box::new(capture_status_from_wire(*c)?))
+            }
             W::LeaseEpoch(l) => CommandResult::LeaseEpoch(LeaseEpochReport {
                 epoch: l.epoch,
                 worktree_id: l.worktree_id,
@@ -1748,6 +1694,23 @@ impl TryFrom<wire::command_result::Result> for CommandResult {
                 bytes_skipped: r.bytes_skipped,
                 removed: r.removed,
                 unchanged: r.unchanged,
+                repositories: r
+                    .repositories
+                    .into_iter()
+                    .map(|r| {
+                        Ok::<_, WireError>(CaptureRepositoryReplanned {
+                            name: r.name,
+                            path: r.path,
+                            worktree_id: r.worktree_id,
+                            epoch: r.epoch,
+                            outcome: capture_repository_outcome(r.outcome)?,
+                            head_n: r.head_n,
+                            head_capture_id: r.head_capture_id,
+                            error_code: r.error_code,
+                            error: r.error,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
             }),
             W::StreamAttached(s) => CommandResult::StreamAttached(StreamAttached {
                 channel_id: ChannelId::new(s.channel_id),
@@ -2082,6 +2045,143 @@ pub fn encode_event(event: &EventEnvelope) -> Vec<u8> {
 /// Returns [`WireError`] on a malformed record.
 pub fn decode_event(bytes: &[u8]) -> Result<EventEnvelope, WireError> {
     wire::EventEnvelope::decode(bytes)?.try_into()
+}
+
+fn capture_status_to_wire(c: CaptureStatusReport) -> wire::CaptureStatusReport {
+    wire::CaptureStatusReport {
+        epoch: c.epoch,
+        worktree_id: c.worktree_id,
+        head_n: c.head_n,
+        pending: c.pending,
+        staged_bytes: c.staged_bytes,
+        uploaded_objects: c.uploaded_objects,
+        uploaded_bytes: c.uploaded_bytes,
+        registered: c.registered,
+        fenced: c.fenced,
+        paused: c.paused,
+        last_snap_unix_ms: c.last_snap_unix_ms,
+        refused: c
+            .refused
+            .into_iter()
+            .map(enum_i32::<_, wire::CaptureClass>)
+            .collect(),
+        pending_bulk: c.pending_bulk,
+        pending_bytes: c.pending_bytes,
+        complete: c.complete,
+        incomplete_reason: c.incomplete_reason,
+        unreadable: c.unreadable,
+        carried: c.carried,
+        unreadable_paths: c.unreadable_paths,
+        register_refused: c.register_refused,
+        register_refused_n: c.register_refused_n,
+        register_missing: c.register_missing,
+        register_refusals: c.register_refusals,
+        repairing: c.repairing,
+        bulk_building: c.bulk_building,
+        snaps: c
+            .snaps
+            .into_iter()
+            .map(|s| wire::CaptureClassSnaps {
+                class: enum_i32::<_, wire::CaptureClass>(s.class),
+                snaps_failed: s.snaps_failed,
+                last_snap_error: s.last_snap_error,
+                snap_failing_since_unix_ms: s.snap_failing_since_unix_ms,
+            })
+            .collect(),
+        launch: c.launch,
+        boot_id: c.boot_id,
+        boot_generation: c.boot_generation,
+        observation: c.observation,
+        overdue: c.overdue.map(|o| wire::CaptureOverdue {
+            step: o.step,
+            started_unix_ms: o.started_unix_ms,
+            running_ms: o.running_ms,
+            bound_ms: o.bound_ms,
+        }),
+        owner_map: c.owner_map,
+        roots: c
+            .roots
+            .into_iter()
+            .map(|r| wire::CaptureRootStatus {
+                name: r.name,
+                path: r.path,
+                status: Some(capture_status_to_wire(r.status)),
+            })
+            .collect(),
+    }
+}
+
+fn capture_status_from_wire(
+    c: wire::CaptureStatusReport,
+) -> Result<CaptureStatusReport, WireError> {
+    Ok(CaptureStatusReport {
+        epoch: c.epoch,
+        worktree_id: c.worktree_id,
+        head_n: c.head_n,
+        pending: c.pending,
+        staged_bytes: c.staged_bytes,
+        uploaded_objects: c.uploaded_objects,
+        uploaded_bytes: c.uploaded_bytes,
+        registered: c.registered,
+        fenced: c.fenced,
+        paused: c.paused,
+        last_snap_unix_ms: c.last_snap_unix_ms,
+        refused: c
+            .refused
+            .into_iter()
+            .map(capture_class)
+            .collect::<Result<_, _>>()?,
+        pending_bulk: c.pending_bulk,
+        pending_bytes: c.pending_bytes,
+        complete: c.complete,
+        incomplete_reason: c.incomplete_reason,
+        unreadable: c.unreadable,
+        carried: c.carried,
+        unreadable_paths: c.unreadable_paths,
+        register_refused: c.register_refused,
+        register_refused_n: c.register_refused_n,
+        register_missing: c.register_missing,
+        register_refusals: c.register_refusals,
+        repairing: c.repairing,
+        bulk_building: c.bulk_building,
+        snaps: c
+            .snaps
+            .into_iter()
+            .map(|s| {
+                Ok::<_, WireError>(CaptureClassSnaps {
+                    class: capture_class(s.class)?,
+                    snaps_failed: s.snaps_failed,
+                    last_snap_error: s.last_snap_error,
+                    snap_failing_since_unix_ms: s.snap_failing_since_unix_ms,
+                })
+            })
+            .collect::<Result<_, _>>()?,
+        launch: c.launch,
+        boot_id: c.boot_id,
+        boot_generation: c.boot_generation,
+        observation: c.observation,
+        overdue: c.overdue.map(|o| CaptureOverdue {
+            step: o.step,
+            started_unix_ms: o.started_unix_ms,
+            running_ms: o.running_ms,
+            bound_ms: o.bound_ms,
+        }),
+        owner_map: c.owner_map,
+        roots: c
+            .roots
+            .into_iter()
+            .map(|r| {
+                Ok::<_, WireError>(CaptureRootStatus {
+                    name: r.name,
+                    path: r.path,
+                    status: capture_status_from_wire(
+                        r.status
+                            .ok_or(WireError::MissingField("capture root status"))?,
+                    )?,
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 #[cfg(test)]
@@ -2597,6 +2697,15 @@ mod tests {
                 capture_id: "abc".to_owned(),
                 kind: CaptureKind::Final,
                 unchanged: false,
+                repositories: vec![CaptureRepositoryStaged {
+                    name: "api".to_owned(),
+                    path: "/workspace/repo/api".to_owned(),
+                    worktree_id: "wt-api".to_owned(),
+                    n: Some(8),
+                    capture_id: Some("def".to_owned()),
+                    unchanged: true,
+                    error: None,
+                }],
             }),
             CommandResult::CaptureStatus(Box::new(CaptureStatusReport {
                 epoch: 2,
@@ -2643,6 +2752,7 @@ mod tests {
                 boot_generation: Some(2),
                 observation: Some(41),
                 owner_map: true,
+                roots: vec![],
                 overdue: Some(CaptureOverdue {
                     step: "small snap › git cat-file --batch-check".to_owned(),
                     started_unix_ms: 1_790_000_000_000,
@@ -2683,6 +2793,7 @@ mod tests {
                 observation: None,
                 overdue: None,
                 owner_map: false,
+                roots: vec![],
             })),
             CommandResult::LeaseEpoch(LeaseEpochReport {
                 epoch: 2,
@@ -2700,6 +2811,17 @@ mod tests {
                 bytes_skipped: 1_512_825,
                 removed: 2,
                 unchanged: false,
+                repositories: vec![CaptureRepositoryReplanned {
+                    name: "notes".to_owned(),
+                    path: "/workspace/repos/notes".to_owned(),
+                    worktree_id: "wt-notes".to_owned(),
+                    epoch: 1,
+                    outcome: CaptureRepositoryOutcome::Failed,
+                    head_n: None,
+                    head_capture_id: None,
+                    error_code: Some("not_a_repository".to_owned()),
+                    error: Some("it holds files and no .git".to_owned()),
+                }],
             }),
             CommandResult::CaptureReplanned(CaptureReplanned {
                 worktree_id: "wt-real".to_owned(),
@@ -2712,6 +2834,7 @@ mod tests {
                 bytes_skipped: 0,
                 removed: 0,
                 unchanged: true,
+                repositories: vec![],
             }),
         ] {
             let msg =

@@ -34,6 +34,11 @@
 //!   `child` are dir object digests, so a dir object's bytes do not depend on where it is
 //!   stored, and a reader resolves a digest through the listed packs' trailing indexes.
 //!
+//! A root that is no repository (a plain workspace root holding repository roots, ADR-0016) has a
+//! git section that names nothing ([`GitSection::absent`]): every file under it is in the
+//! workspace class's `tree/` (bulk directories in the bulk class), with its mode and mtime in the
+//! dir objects, and it carries no worktree metadata overlay.
+//!
 //! The git section can carry `symrefs` (symbolic refs other than `HEAD`, name → target; each is
 //! in `refs` too, by the sha it resolved to). The workspace section can carry `worktree_meta` ([`WorktreeMeta`]): the worktree metadata
 //! overlay (modes, nanosecond mtimes, untracked directories and hardlink groups of the working
@@ -181,6 +186,34 @@ pub const OBJECT_FORMATS: [&str; 2] = ["sha1", "sha256"];
 pub const REF_FORMATS: [&str; 2] = ["files", "reftable"];
 
 impl GitSection {
+    /// The git section of a root that is no repository (a plain workspace root, ADR-0016): it
+    /// names nothing — no pack, ref, `HEAD` or tree — and the workspace class holds every file.
+    #[must_use]
+    pub fn absent() -> Self {
+        Self {
+            packs: Vec::new(),
+            refs: BTreeMap::new(),
+            head: String::new(),
+            fsck: FsckStatus::Verified,
+            symrefs: BTreeMap::new(),
+            worktree_tree: None,
+            index_tree: None,
+            raw_tree: None,
+            object_format: None,
+            ref_format: None,
+        }
+    }
+
+    /// Whether the captured root is no repository ([`Self::absent`]). A repository's section
+    /// always names a `HEAD`, even one with no commit.
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        self.head.is_empty()
+            && self.packs.is_empty()
+            && self.refs.is_empty()
+            && self.checkout_tree_id().is_none()
+    }
+
     /// The repository's object format: [`Self::object_format`], `sha1` when absent.
     #[must_use]
     pub fn object_format(&self) -> &str {
@@ -659,7 +692,7 @@ impl Manifest {
                 .flatten()
                 .cloned(),
         );
-        if !git.head.starts_with("refs/") {
+        if !git.head.is_empty() && !git.head.starts_with("refs/") {
             tips.push(git.head.clone());
         }
         tips.sort();

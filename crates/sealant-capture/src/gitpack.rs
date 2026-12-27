@@ -2933,11 +2933,30 @@ pub enum NestedStorage {
 /// Most alternates git follows from one object store (its own `MAX_ALTERNATES` depth).
 const ALTERNATE_DEPTH: usize = 5;
 
+/// What a capture of one root holds, for the classification of the git storage under it.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureScope<'a> {
+    /// The root's own repository; `None` for a plain root, which has none (ADR-0016).
+    pub top: Option<&'a GitRepo>,
+    /// The root.
+    pub workspace: &'a Path,
+    /// Capture roots under it another engine captures: storage there is outside this capture.
+    pub excluded: &'a crate::roots::ExcludedRoots,
+}
+
+impl CaptureScope<'_> {
+    /// Whether this capture's chunked classes hold what is at `path`.
+    fn holds(&self, path: &Path) -> bool {
+        is_within(path, self.workspace)
+            && !self.excluded.get().iter().any(|root| is_within(path, root))
+    }
+}
+
 /// How the nested repository at `dir` (a directory holding a `.git`) keeps its git storage,
-/// for a capture of `workspace` whose top-level repository is `top`: its git directory (a
+/// for a capture of `scope`: its git directory (a
 /// `.git` directory, or the one a `.git` file names), classified by [`git_dir_storage`].
 #[must_use]
-pub fn nested_storage(top: &GitRepo, workspace: &Path, dir: &Path) -> NestedStorage {
+pub fn nested_storage(scope: CaptureScope<'_>, dir: &Path) -> NestedStorage {
     let dotgit = dir.join(".git");
     let git_dir = match fs::symlink_metadata(&dotgit) {
         Ok(meta) if meta.is_file() => match pointer(&dotgit, b"gitdir: ", dir) {
@@ -2953,7 +2972,7 @@ pub fn nested_storage(top: &GitRepo, workspace: &Path, dir: &Path) -> NestedStor
         Err(e) if index_vanished(&e) => return NestedStorage::Carried,
         Err(e) => return NestedStorage::Unrepresentable(format!("its .git cannot be read ({e})")),
     };
-    git_dir_storage(top, workspace, &git_dir, Some(dir))
+    git_dir_storage(scope, &git_dir, Some(dir))
 }
 
 /// Whether `dir` is a git directory as git decides it (`is_git_directory`): a `HEAD` that is a
@@ -2988,8 +3007,7 @@ pub fn is_git_directory(dir: &Path) -> bool {
     }
 }
 
-/// How the git directory `git_dir` keeps its git storage, for a capture of `workspace` whose
-/// top-level repository is `top`; `worktree` is the directory whose `.git` names it, `None`
+/// How the git directory `git_dir` keeps its git storage, for a capture of `scope`; `worktree` is the directory whose `.git` names it, `None`
 /// for a bare repository (or a submodule's git directory with no checkout). The git directory,
 /// its common directory, its primary object store — where it is, followed through symlinks —
 /// and every object store its alternates name (followed as git follows them) must each be
@@ -3001,35 +3019,44 @@ pub fn is_git_directory(dir: &Path) -> bool {
 /// classes carry, and a bare repository was never looked at).
 #[must_use]
 pub fn git_dir_storage(
-    top: &GitRepo,
-    workspace: &Path,
+    scope: CaptureScope<'_>,
     git_dir: &Path,
     worktree: Option<&Path>,
 ) -> NestedStorage {
     let unreadable = |what: &str, e: &dyn std::fmt::Display| {
         NestedStorage::Unrepresentable(format!("its {what} cannot be read ({e})"))
     };
-    let top_worktrees = resolved(&top.common_dir.join("worktrees"));
-    let top_objects = resolved(&top.common_dir.join("objects"));
-    let top_git_dirs = [resolved(&top.git_dir), resolved(&top.common_dir)];
+    // The top-level repository's directories; a plain root has none, and nothing is in them.
+    let top_worktrees = scope
+        .top
+        .map(|top| resolved(&top.common_dir.join("worktrees")));
+    let top_objects = scope
+        .top
+        .map(|top| resolved(&top.common_dir.join("objects")));
+    let top_git_dirs = scope
+        .top
+        .map(|top| [resolved(&top.git_dir), resolved(&top.common_dir)]);
+    let within = |at: &Path, dir: &Option<PathBuf>| dir.as_ref().is_some_and(|d| at.starts_with(d));
     // Carried as files: under the workspace (the chunked classes), or in the top-level git
     // directories the workspace class mounts — never their object store (the git section's)
     // or another worktree's administrative directory.
     let carried = |path: &Path| {
         let at = resolved(path);
-        if at.starts_with(&top_objects) {
+        if within(&at, &top_objects) {
             return false;
         }
-        if top_git_dirs.iter().any(|d| at.starts_with(d)) {
-            return !at.starts_with(&top_worktrees) || at.starts_with(&top_git_dirs[0]);
+        if let Some(git_dirs) = &top_git_dirs
+            && git_dirs.iter().any(|d| at.starts_with(d))
+        {
+            return !within(&at, &top_worktrees) || at.starts_with(&git_dirs[0]);
         }
-        is_within(path, workspace)
+        scope.holds(path)
     };
     // An object store the git section does not carry: the top-level one's insides (a store
     // there is re-packed, not kept as files), or storage outside the workspace.
     let uncarried_store = |store: &Path, what: &str| {
         let at = resolved(store);
-        NestedStorage::Unrepresentable(if at.starts_with(&top_objects) {
+        NestedStorage::Unrepresentable(if within(&at, &top_objects) {
             format!(
                 "{what} {}, inside the top-level object store, which a capture re-packs rather \
                  than keeps as files",
@@ -3040,7 +3067,9 @@ pub fn git_dir_storage(
         })
     };
     let git_dir_at = resolved(git_dir);
-    if git_dir_at.starts_with(&top_worktrees) && git_dir_at != top_git_dirs[0] {
+    if within(&git_dir_at, &top_worktrees)
+        && top_git_dirs.as_ref().is_some_and(|d| git_dir_at != d[0])
+    {
         // The top-level repository's own linked worktree: carried as such when its admin
         // names this directory as its worktree.
         let names_dir = worktree.is_some_and(|dir| {
@@ -3049,7 +3078,7 @@ pub fn git_dir_storage(
                 .flatten()
                 .and_then(|p| p.parent().map(resolved))
                 .is_some_and(|wt| wt == resolved(dir))
-                && is_within(dir, workspace)
+                && scope.holds(dir)
         });
         return if names_dir {
             NestedStorage::TopWorktree
@@ -3072,7 +3101,10 @@ pub fn git_dir_storage(
         Ok(None) => git_dir.to_path_buf(),
         Err(e) => return unreadable("commondir file", &e),
     };
-    if resolved(&common) == top_git_dirs[1] {
+    if top_git_dirs
+        .as_ref()
+        .is_some_and(|d| resolved(&common) == d[1])
+    {
         // The top-level repository's common directory: its refs and objects are the git
         // section's, and so are its own alternates.
         return NestedStorage::BorrowsTop;
@@ -3088,7 +3120,10 @@ pub fn git_dir_storage(
     // top-level store borrows it as surely as an alternate does, and one to storage the
     // workspace does not hold is that storage.
     let primary = common.join("objects");
-    if resolved(&primary) == top_objects {
+    if top_objects
+        .as_ref()
+        .is_some_and(|top| resolved(&primary) == *top)
+    {
         borrows = true;
     } else if !carried(&primary) {
         return uncarried_store(&primary, "its object store is");
@@ -3130,7 +3165,10 @@ pub fn git_dir_storage(
             } else {
                 normalized(&resolved(&store).join(named))
             };
-            if resolved(&alternate) == top_objects {
+            if top_objects
+                .as_ref()
+                .is_some_and(|top| resolved(&alternate) == *top)
+            {
                 borrows = true;
             } else if !carried(&alternate) {
                 return uncarried_store(&alternate, "it borrows objects from");
