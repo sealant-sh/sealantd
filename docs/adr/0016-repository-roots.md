@@ -1,9 +1,12 @@
 # Repository roots: one capture engine per repository a session holds
 
-Status: proposed 2026-10-03. Cross-repo: Mend ADR 0010 (repositories in a session: the product
-decision, the interim that ships without this change, and the Mend half of the capture channel).
-Amends ADR-0015 ("Capture format", "Ports and crate layout", "Lifecycle"). Nothing here is built
-yet; this records the design the daemon is asked to implement.
+Status: accepted 2026-12-27, with the amendment below (a main root that is no repository). Built in
+SLNT-1767. Cross-repo: Mend ADR 0011 (repositories in a session: the product decision, the interim
+that shipped without this change, and the Mend half of the capture channel; numbered 0010 when this
+was proposed) and Mend ADR 0032 (multi-repo projects). Amends ADR-0015 ("Capture format", "Ports and
+crate layout", "Lifecycle").
+
+Where the amendment and the text above it differ, the amendment holds.
 
 ## Context
 
@@ -49,9 +52,9 @@ worktree ids, which Mend's channel admits for the session's repositories (today 
 
 ```rust
 pub struct PlanRepository {
-    /// The directory name under /workspace/repos/.
+    /// The directory name.
     pub name: String,
-    /// Absolute path of the root: /workspace/repos/<name>.
+    /// Absolute path of the root: /workspace/repos/<name>, or /workspace/repo/<name> (amendment).
     pub path: String,
     pub worktree_id: String,
     pub epoch: u64,
@@ -60,6 +63,8 @@ pub struct PlanRepository {
     pub get_urls: BTreeMap<String, String>,
     /// How this executor was told to treat a directory already at `path` (see "Adopt").
     pub existing: ExistingRoot, // `materialise` | `adopt`
+    /// Remotes the repository should have, as the plan's own `remotes` (amendment).
+    pub remotes: Vec<PlanRemote>,
 }
 ```
 
@@ -108,6 +113,87 @@ names which root is fenced.
 - `sources` and binds (ADR-0014) are untouched. A repository is neither.
 - The capture format is unchanged per manifest; only `manifest_features` grows.
 
+## Amendment, 2026-12-27: a main root that is no repository
+
+Mend ADR 0032 makes several repositories one project. Its workspace has `/workspace/repo` as a plain
+directory holding one directory per repository, `/workspace/repo/<name>`, and the harness starts in
+`/workspace/repo`. Mend writes `AGENTS.md` (and a `CLAUDE.md` link) there, and the agent may write
+beside the repositories. Those files belong to no repository, and must be saved too.
+
+### Two places for a repository
+
+`PlanRepository.path` is `/workspace/repo/<name>` for a repository of the project, or
+`/workspace/repos/<name>` for a project added to the session (Mend ADR 0011). Nothing else is
+accepted: what is under a repository's path is swept to its head. A path anywhere else, a path or a
+worktree id named twice, or a `sources` entry inside a repository is a control-plane bug, and a boot
+refuses the plan before it writes anything.
+
+### The plain root
+
+- **When.** The main root is plain when its head is a plain root's capture. With no head yet, it is
+  plain when the plan names a repository under it. A plan with no such repository gives a Git
+  repository at `/workspace/repo`, as before.
+- **What it captures.** The git section names nothing: `packs: []`, `refs: {}`, `head: ""`, no trees.
+  Every file under the root is in the workspace class at `tree/<path>`, with its mode and mtime in the
+  dir objects. Bulk directories are in the bulk class, as in a repository. There is no ignore rule and
+  no worktree metadata overlay, since the overlay describes a git tree. The manifest format does not
+  change, and Mend already reads such a section: it verifies as one that restores nothing.
+- **What it leaves alone.** Every repository under it. The main engine does not list, watch, restore
+  or sweep those paths. That holds for a main root that is a repository too, and for a head from
+  before one of the paths was a repository. A path the plan names that holds something other than a
+  repository stays the main root's, so what is there is still saved.
+- **A `.git` someone makes at the plain root** is files like any other.
+- **The two kinds don't mix on one disk.** A re-plan that would make a plain root of a disk with a
+  repository at `/workspace/repo` is refused (`root-is-a-repository`), with nothing written. A standby
+  for a multi-repository project therefore has to be planned with its `repositories` from its first
+  boot.
+- **A final snap still refuses what it can't bring back.** On a plain root that includes a linked
+  worktree made beside a repository (`git worktree add ../fix` in `/workspace/repo/api`), whose index
+  and `HEAD` live in that repository, and a file hardlinked between the workspace and the bulk class.
+  The final flush is incomplete and names them.
+
+### The `repositories` feature
+
+The daemon lists `repositories` in the request's `manifest_features`. Mend plans repositories, and
+hands out a plain head, only to a daemon that lists it. It isn't a feature a store has to list back:
+one that doesn't plans no repositories, and nothing it is sent changes. So a daemon with this change
+works against a Mend without it.
+
+### Boot, re-plan and recovery
+
+- **One path.** The main root and every repository come up through the same code: resume the disk when
+  its own staging continues the chain, adopt it, or materialise the head.
+- **`existing`** decides about a repository no engine captured. `adopt` keeps the disk, takes a
+  `checkpoint` at once and continues the chain from the plan's head, or starts it when there is none.
+  `materialise` brings the disk to the head, as a boot does to the main root. An empty path gets the
+  head either way.
+- **`remotes`.** A repository built from capture 0 has no `origin`, just as the main one hasn't. The
+  plan names each repository's remotes, and they are set by the same rule.
+- **A re-plan never takes the session's work back.** Under the identity an executor already holds,
+  only that executor moves the chain. A head behind its newest capture is its own past, so the root is
+  left as it is. Before, a re-plan that found captures still to ship materialised the older head over
+  the live disk, which removed every file made since. Nothing hit it, because only an unclaimed
+  standby was ever re-planned.
+- **Failures.** At a re-plan each repository's outcome is in the answer's `repositories`:
+  `unchanged`, `materialised`, `adopted`, `resumed`, `stopped`, or `failed` with an `error_code`
+  (`not_a_repository`, `invalid_repository`, `store_unfit`, `restore_failed`, `snapshot_failed`). None
+  fails the command or another root. At a boot, a repository whose head can't be restored fails the
+  boot, since a harness must not start on part of the project. A path that is `not_a_repository`
+  doesn't. A recovery boot saves every root it can and is incomplete (`unavailable`) while it can't
+  resume one that may hold work.
+
+### Answers
+
+- `capture.now` snaps every root at once, so a checkpoint is of all the repositories at one moment.
+  Both flushes run on every root at once, each within the deadline.
+- `capture.status` and a flush's answer list each root's own status in `roots`, the main root first,
+  when the session holds repositories. At the top level `pending`, `pending_bulk`, `pending_bytes` and
+  `staged_bytes` are sums; `refused`, `bulk_building` and `repairing` hold for any root; `complete`
+  needs every root. The rest is the main root's.
+- A root whose lease is lost stops shipping. Only the main root's pauses the harness.
+- A final flush stops the writers once. Each root takes its census of leftover processes while no
+  other root's engine runs, since another root's `git` would read as a writer still alive.
+
 ## Consequences
 
 - Mend's review, checkpoints and landing work for a sibling exactly as for the main worktree, from
@@ -135,11 +221,12 @@ names which root is fenced.
   every sibling commit re-chunks `.git/objects`. Kept only until this lands.
 - **A `sources` entry per sibling.** Read-only, capped, nothing travels back. Not a worktree.
 
-## Open questions
+## Questions settled
 
-1. Whether a repository engine shares the main engine's inotify budget or has one of its own; a
-   sibling the size of a monorepo could push the main root to polling.
-2. Whether `repositories` removed from the plan should stop the engine only, or also remove the
-   directory. Mend has no in-session remove verb yet, so nothing asks today.
-3. Whether the adopt snapshot should be `checkpoint` or a new `adopt` kind, so Mend can tell a
-   chain that began from an executor's disk from one that began from the store.
+1. **inotify budget.** The engines share one budget (`WatchLedger`), first come, first served. The
+   main root starts first, so a large repository polls rather than push the main root to polling.
+2. **A repository the plan no longer names.** Its engine stops and the directory stays. Under
+   `/workspace/repo` its files become the main root's to save again. What it had staged and not
+   shipped stays on the disk. Mend still has no verb that asks for this.
+3. **The adopt snapshot's kind** is `checkpoint`. A chain that began from an executor's disk has no
+   parent and that kind at its first capture, which tells it apart without a new one.

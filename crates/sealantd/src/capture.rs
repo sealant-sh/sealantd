@@ -2,24 +2,39 @@
 //! bulk clocks, the shipper worker), lease heartbeats with the fence that pauses the harness
 //! (`SIGSTOP`, never kill), the `capture.*` / `lease.epoch` control commands, and the re-plan
 //! that moves a standby executor onto the worktree the control plane assigned it.
+//!
+//! A session can hold repositories beside its main worktree (ADR-0016). Each is a
+//! [`CaptureRuntime`] of its own — engine, shipper, lease, heartbeat, fence — that the main one
+//! holds and commands: `capture.now`, both flushes and the re-plan go to every root, and the
+//! answers add up. What one root's lease or registrar does to it stays with it: only the main
+//! root's fence pauses the harness.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sealant_capture::manifest::DirFormat;
-use sealant_capture::registrar::{HeartbeatRequest, PlanGetRequest, RegistrarError};
+use sealant_capture::registrar::{
+    HeadInfo, HeartbeatRequest, PlanGetRequest, PlanGetResponse, PlanRemote, PlanRepository,
+    PlanSource, RegistrarError,
+};
 use sealant_capture::{
-    BlobSink, CadenceRunner, CaptureKind as EngineKind, Class, MaterializeClass, Materializer,
-    Registrar,
+    BlobSink, CadenceRunner, CaptureEngine, CaptureKind as EngineKind, Class, MaterializeClass,
+    Materializer, Registrar,
 };
 use sealant_protocol::{
-    CaptureClass, CaptureClassSnaps, CaptureKind, CaptureOverdue, CaptureReplanned, CaptureStaged,
-    CaptureStatusReport, ControlError, ControlErrorCode, LeaseEpochReport, ProcessId, Signal,
+    CaptureClass, CaptureClassSnaps, CaptureKind, CaptureOverdue, CaptureReplanned,
+    CaptureRepositoryOutcome, CaptureRepositoryReplanned, CaptureRepositoryStaged,
+    CaptureRootStatus, CaptureStaged, CaptureStatusReport, ControlError, ControlErrorCode,
+    LeaseEpochReport, ProcessId, Signal,
 };
 
-use crate::boot::capture::{CaptureBoot, SharedMinter, SourceLayout};
+use crate::boot::capture::{CaptureBoot, PlanTerms, SharedMinter, SourceLayout, plain_root};
 use crate::boot::remotes;
+use crate::boot::repositories::{
+    self, OnDisk, RepositoryError, RepositoryOpener, Surveyed, UnavailableRoot,
+};
 use crate::boot::sources;
 use crate::runtime::Runtime;
 
@@ -59,6 +74,45 @@ fn overdue() -> Option<CaptureOverdue> {
     })
 }
 
+/// The status of a root no engine captures: nothing staged, nothing saved.
+fn without_engine(worktree_id: String, epoch: u64, reason: &str) -> CaptureStatusReport {
+    CaptureStatusReport {
+        epoch,
+        worktree_id,
+        head_n: None,
+        pending: 0,
+        staged_bytes: 0,
+        uploaded_objects: 0,
+        uploaded_bytes: 0,
+        registered: 0,
+        fenced: false,
+        paused: false,
+        last_snap_unix_ms: None,
+        refused: Vec::new(),
+        pending_bulk: 0,
+        pending_bytes: 0,
+        complete: false,
+        incomplete_reason: Some(reason.to_owned()),
+        unreadable: None,
+        carried: None,
+        unreadable_paths: Vec::new(),
+        register_refused: None,
+        register_refused_n: None,
+        register_missing: Vec::new(),
+        register_refusals: None,
+        repairing: false,
+        bulk_building: false,
+        snaps: Vec::new(),
+        launch: None,
+        boot_id: None,
+        boot_generation: None,
+        observation: None,
+        overdue: None,
+        owner_map: false,
+        roots: Vec::new(),
+    }
+}
+
 /// What the last final flush on this executor came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalOutcome {
@@ -89,8 +143,70 @@ enum Currency {
     Now,
 }
 
-/// The capture engine and its background loops.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every root of the session, for the census each takes before it seals: a root's snap runs git,
+/// and a census taken meanwhile would find it alive after the writers stopped.
+#[derive(Default)]
+struct SessionCensus {
+    roots: Mutex<Vec<Weak<CaptureRuntime>>>,
+    one: Mutex<()>,
+}
+
+impl SessionCensus {
+    /// Run `census` for the root at `root` while no other root's engine runs: each is waited for
+    /// in turn, and held. One census at a time, so two roots never wait for each other's engine.
+    fn take<R>(&self, root: &Path, census: impl FnOnce() -> R) -> R {
+        fn holding<R>(others: &[Arc<CaptureRuntime>], census: impl FnOnce() -> R) -> R {
+            match others {
+                [] => census(),
+                [first, rest @ ..] => first.runner.with_engine(|_| holding(rest, census)),
+            }
+        }
+        let _one = lock(&self.one);
+        let others: Vec<Arc<CaptureRuntime>> = lock(&self.roots)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|other| other.root() != root)
+            .collect();
+        holding(&others, census)
+    }
+}
+
+/// The part of a plan one root moves onto.
+struct RootPlan<'a> {
+    worktree_id: &'a str,
+    epoch: u64,
+    head: Option<&'a HeadInfo>,
+    get_urls: &'a std::collections::BTreeMap<String, String>,
+    remotes: &'a [PlanRemote],
+    sources: &'a [PlanSource],
+}
+
+/// The capture engine of one root and its background loops; the main root's also holds the
+/// session's repositories (see the module docs).
 pub struct CaptureRuntime {
+    /// The repository's name; empty for the main root.
+    name: String,
+    /// The disk was taken as it was found: a checkpoint is staged as soon as the engine starts.
+    adopted: bool,
+    /// The main root's: the session's repositories, each captured by an engine of its own.
+    repositories: Mutex<Vec<Arc<CaptureRuntime>>>,
+    /// The main root's: the repositories the plan names that no engine captures.
+    unavailable: Mutex<Vec<UnavailableRoot>>,
+    /// The main root's: how a re-plan brings up a repository the session gains.
+    opener: Option<RepositoryOpener>,
+    /// One re-plan at a time, and no final flush meanwhile: the roots it flushes stay the same.
+    replanning: Mutex<()>,
+    census: Arc<SessionCensus>,
+    /// The runtime this engine started on, for the repositories a re-plan starts later.
+    runtime: Mutex<Weak<Runtime>>,
+    /// The daemon's shutdown deadline, once one was set.
+    cutoff: Mutex<Option<Instant>>,
+    /// The plan no longer names this repository: its heartbeats end.
+    stopped: AtomicBool,
     runner: CadenceRunner,
     registrar: Arc<dyn Registrar>,
     sink: Arc<dyn BlobSink>,
@@ -130,9 +246,14 @@ impl std::fmt::Debug for CaptureRuntime {
 }
 
 impl CaptureRuntime {
-    /// Wrap a materialized boot.
+    /// Wrap a materialized boot, its repositories included.
     #[must_use]
     pub fn new(boot: CaptureBoot) -> Arc<Self> {
+        Self::assemble(boot, &Arc::default())
+    }
+
+    fn assemble(mut boot: CaptureBoot, census: &Arc<SessionCensus>) -> Arc<Self> {
+        let session = std::mem::take(&mut boot.session);
         let mut shipper = boot
             .engine
             .shipper(boot.sink.clone(), boot.registrar.clone());
@@ -148,7 +269,23 @@ impl CaptureRuntime {
         let observer = boot.engine.observer();
         let unclaimed = crate::unclaimed::Unclaimed::load(&boot.layout.staging_dir);
         let owner_map = boot.engine.config().owners.is_some();
-        Arc::new(Self {
+        let runtime = Arc::new(Self {
+            name: session.name,
+            adopted: session.adopted,
+            repositories: Mutex::new(
+                session
+                    .repositories
+                    .into_iter()
+                    .map(|repository| Self::assemble(repository, census))
+                    .collect(),
+            ),
+            unavailable: Mutex::new(session.unavailable),
+            opener: session.opener,
+            replanning: Mutex::new(()),
+            census: Arc::clone(census),
+            runtime: Mutex::new(Weak::new()),
+            cutoff: Mutex::new(None),
+            stopped: AtomicBool::new(false),
             runner: CadenceRunner::new(boot.engine, shipper),
             resumed,
             registrar: boot.registrar,
@@ -165,6 +302,45 @@ impl CaptureRuntime {
             observer,
             unclaimed,
             owner_map,
+        });
+        lock(&census.roots).push(Arc::downgrade(&runtime));
+        runtime
+    }
+
+    /// The root this engine captures.
+    fn root(&self) -> &Path {
+        &self.layout.working_directory
+    }
+
+    /// The session's repositories an engine captures (none of a repository's own).
+    #[must_use]
+    pub fn repositories(&self) -> Vec<Arc<Self>> {
+        lock(&self.repositories).clone()
+    }
+
+    /// Run `f` on every root at once — each has an engine, a queue and a registrar of its own, and
+    /// one that is slow or refused holds no other back — and answer the main root's and each
+    /// repository's.
+    fn each_root<R: Send>(&self, f: impl Fn(&Self) -> R + Sync) -> (R, Vec<(Arc<Self>, R)>) {
+        let repositories = self.repositories();
+        if repositories.is_empty() {
+            return (f(self), Vec::new());
+        }
+        std::thread::scope(|scope| {
+            let running: Vec<_> = repositories
+                .iter()
+                .map(|repository| scope.spawn(|| f(repository)))
+                .collect();
+            let main = f(self);
+            let answers = running
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Vec<_>>();
+            (main, repositories.iter().cloned().zip(answers).collect())
         })
     }
 
@@ -223,6 +399,7 @@ impl CaptureRuntime {
 
     fn start_with(self: &Arc<Self>, runtime: Arc<Runtime>, harness: Option<ProcessId>) {
         *self.harness.lock().unwrap_or_else(|e| e.into_inner()) = harness;
+        *lock(&self.runtime) = Arc::downgrade(&runtime);
         let cadence = self.runner.with_engine(|e| e.config().cadence);
 
         // Scheduled snaps stop once the daemon is hard-stopping, and once a final flush stopped
@@ -235,11 +412,15 @@ impl CaptureRuntime {
         })));
         // No process alive at a final flush's seal (review 2026-09-28, sixth pass, #1).
         let rt = runtime.clone();
-        self.runner
-            .set_census(Some(Arc::new(move || rt.census_writers())));
+        let session = Arc::clone(&self.census);
+        let root = self.root().to_path_buf();
+        self.runner.set_census(Some(Arc::new(move || {
+            session.take(&root, || rt.census_writers())
+        })));
         // A disk the boot resumed may have changed after its last snap, while no watcher ran:
-        // both classes are snapped on their quiet clocks, as after any change.
-        if self.resumed {
+        // both classes are snapped on their quiet clocks, as after any change. So is what an
+        // adopted repository holds that no capture does (its checkpoint takes the small class).
+        if self.resumed || self.adopted {
             self.runner
                 .signal(sealant_capture::ChangeSignal::Changed(Class::Small));
             self.runner
@@ -250,12 +431,16 @@ impl CaptureRuntime {
         // elapses without a successful heartbeat; resume when a later heartbeat succeeds with
         // the same epoch.
         let this = Arc::clone(self);
+        let rt = runtime.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(cadence.heartbeat);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_ok = Instant::now();
             loop {
                 ticker.tick().await;
+                if this.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
                 let registrar = this.registrar.clone();
                 let (worktree_id, epoch) = this.identity();
                 let req = HeartbeatRequest { worktree_id, epoch };
@@ -266,7 +451,7 @@ impl CaptureRuntime {
                         last_ok = Instant::now();
                         if this.paused.load(Ordering::Relaxed) && !this.runner.shipper().is_fenced()
                         {
-                            this.resume(&runtime);
+                            this.resume(&rt);
                         }
                     }
                     Ok(Err(error @ RegistrarError::Fenced { .. })) => {
@@ -274,13 +459,13 @@ impl CaptureRuntime {
                         if this.identity().1 != epoch {
                             continue;
                         }
-                        tracing::warn!(%error, "lease fenced; pausing the harness");
+                        tracing::warn!(repository = %this.name, %error, "lease fenced; its captures stop, and a main root's harness pauses");
                         this.runner
                             .shipper()
                             .status
                             .fenced
                             .store(true, Ordering::Relaxed);
-                        this.pause(&runtime);
+                        this.pause(&rt);
                     }
                     // 404 (or 409) `lease-lost`: the lease is not live. Pause now, adopt no
                     // epoch, and resume when a heartbeat under this identity succeeds again
@@ -289,19 +474,30 @@ impl CaptureRuntime {
                         if this.identity().1 != epoch {
                             continue;
                         }
-                        tracing::warn!(%error, "lease lost; pausing the harness");
-                        this.pause(&runtime);
+                        tracing::warn!(repository = %this.name, %error, "lease lost; a main root's harness pauses");
+                        this.pause(&rt);
                     }
                     Ok(Err(error)) => {
-                        tracing::warn!(%error, "lease heartbeat failed");
+                        tracing::warn!(repository = %this.name, %error, "lease heartbeat failed");
                         if last_ok.elapsed() >= cadence.lease_ttl {
-                            this.pause(&runtime);
+                            this.pause(&rt);
                         }
                     }
                     Err(error) => tracing::warn!(%error, "heartbeat task failed"),
                 }
             }
         });
+
+        for repository in self.repositories() {
+            repository.start_with(runtime.clone(), None);
+            if repository.adopted {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) = repository.snap_root(CaptureKind::Checkpoint) {
+                        tracing::error!(repository = %repository.name, %error, "the adopted repository's checkpoint failed; its next snap takes it");
+                    }
+                });
+            }
+        }
     }
 
     fn pause(&self, runtime: &Runtime) {
@@ -334,15 +530,51 @@ impl CaptureRuntime {
         {
             tracing::warn!(%error, "could not resume the harness");
         }
-        tracing::info!("lease heartbeat succeeded; harness resumed");
+        tracing::info!(repository = %self.name, "lease heartbeat succeeded; resumed");
     }
 
     /// Take a small-class snap ahead of the timers (a turn boundary, a checkpoint) and stage
-    /// it; the worker ships it. A bulk build in progress yields to it. Blocking.
+    /// it; the worker ships it. A bulk build in progress yields to it. Every root is snapped at
+    /// once, so a checkpoint holds the session's repositories at one moment; a repository whose
+    /// snap fails is said in its entry. Blocking.
     ///
     /// # Errors
-    /// Returns [`ControlError`] when the snap fails.
+    /// Returns [`ControlError`] when the main root's snap fails.
     pub fn snap(&self, kind: CaptureKind) -> Result<CaptureStaged, ControlError> {
+        if self.nothing_to_save() {
+            return self.snap_root(kind);
+        }
+        let (main, repositories) = self.each_root(|root| root.snap_root(kind));
+        let repositories = repositories
+            .into_iter()
+            .map(|(repository, staged)| {
+                let (worktree_id, _) = repository.identity();
+                let (staged, error) = match staged {
+                    Ok(staged) => (Some(staged), None),
+                    Err(error) => {
+                        tracing::error!(repository = %repository.name, %error, "the repository's snap failed");
+                        (None, Some(error.message))
+                    }
+                };
+                CaptureRepositoryStaged {
+                    name: repository.name.clone(),
+                    path: repository.root().display().to_string(),
+                    worktree_id,
+                    n: staged.as_ref().map(|s| s.n),
+                    unchanged: staged.as_ref().is_some_and(|s| s.unchanged),
+                    capture_id: staged.map(|s| s.capture_id),
+                    error,
+                }
+            })
+            .collect();
+        Ok(CaptureStaged {
+            repositories,
+            ..main?
+        })
+    }
+
+    /// [`Self::snap`] of this root alone.
+    fn snap_root(&self, kind: CaptureKind) -> Result<CaptureStaged, ControlError> {
         if self.nothing_to_save() {
             return Err(ControlError::new(
                 ControlErrorCode::PolicyDenied,
@@ -360,6 +592,7 @@ impl CaptureRuntime {
             capture_id: staged.manifest.capture_id,
             kind,
             unchanged: staged.unchanged,
+            repositories: Vec::new(),
         })
     }
 
@@ -367,23 +600,40 @@ impl CaptureRuntime {
     /// of a bulk capture still uploading, bounded by `deadline` as the caller gave it (or the
     /// shutdown grace) — never clamped to the grace when given (it once was, to 10 s, which cut
     /// every flush of a dependency tree short). The report says what is left (`pending`,
-    /// `pending_bulk`, `pending_bytes`, `refused`). Blocking.
+    /// `pending_bulk`, `pending_bytes`, `refused`), over every root and of each: all of them flush
+    /// at once, each within `deadline`. Blocking.
     ///
     /// # Errors
-    /// Returns [`ControlError`] when the snap fails or shipping stops on a fence or a conflict.
+    /// Returns [`ControlError`] when the main root's snap fails or its shipping stops on a fence
+    /// or a conflict. A repository's does not fail the flush: its entry in the report says it.
     pub fn flush_suspend(&self, deadline: Duration) -> Result<CaptureStatusReport, ControlError> {
+        if self.nothing_to_save() {
+            return Ok(self.status());
+        }
+        let (main, repositories) = self.each_root(|root| root.flush_suspend_root(deadline));
+        for (repository, flushed) in repositories {
+            if let Err(error) = flushed {
+                tracing::error!(repository = %repository.name, %error, "the repository's suspend flush did not finish");
+            }
+        }
+        main?;
+        Ok(self.status())
+    }
+
+    /// [`Self::flush_suspend`] of this root alone.
+    fn flush_suspend_root(&self, deadline: Duration) -> Result<(), ControlError> {
         // After a complete final flush, over the disk it captured, a suspend flush is a status
         // read: it answers the final flush's report and stages nothing (a suspend capture of
         // the same tree after the final one left the chain's head reading `suspend`).
-        if self.runner.sealed_and_current() || self.nothing_to_save() {
-            return Ok(self.status());
+        if self.runner.sealed_and_current() {
+            return Ok(());
         }
         self.runner
             .flush(EngineKind::Suspend, Some(deadline))
             .map_err(|error| ControlError::internal(error.to_string()))?;
         self.last_snap_unix_ms
             .store(now_unix_ms(), Ordering::Relaxed);
-        Ok(self.status())
+        Ok(())
     }
 
     /// The capture half of a final flush ([`Runtime::final_flush`] stops the writers first; when
@@ -393,19 +643,35 @@ impl CaptureRuntime {
     /// can be). Records the outcome and reports it as `complete` / `incomplete_reason`: the
     /// quiesce's reason first, else `snapshot-failed`, `fenced`, `conflict`, `deadline` or
     /// `ship-failed`. Never an error: an incomplete flush is an answer, not a failure to answer.
-    /// Blocking.
+    /// Every root is flushed at once, each within `deadline`, and the answer is complete only when
+    /// every one is. Blocking.
     pub fn flush_final(
         &self,
         deadline: Option<Duration>,
         quiesce: Option<&'static str>,
     ) -> CaptureStatusReport {
+        // A re-plan bringing a repository in is waited for: its root is flushed too.
+        let _roots = lock(&self.replanning);
         // A standby no session claimed and no writer was admitted on: nothing here is a
         // session's, and its placeholder's captures can never register (the registrar refuses
         // every write for it). Nothing is snapped or waited for (Docker end to end, round 8,
         // F7: the launch waited 12 minutes on them, failed, and needed a discard).
         if self.unclaimed.release() {
-            return self.release_with_nothing_to_save();
+            for repository in self.repositories() {
+                repository.release_with_nothing_to_save();
+            }
+            self.release_with_nothing_to_save();
+        } else {
+            self.each_root(|root| root.flush_final_root(deadline, quiesce));
         }
+        // The flush's own answer: its snaps, taken after every writer stopped, read every
+        // class as it was — a class that polls included (before, a polled class made every
+        // final flush answer `changed`, and a daemon whose bulk class polled never exited 0).
+        self.report(Currency::AsSnapped)
+    }
+
+    /// [`Self::flush_final`] of this root alone.
+    fn flush_final_root(&self, deadline: Option<Duration>, quiesce: Option<&'static str>) {
         // The chain is sealed ([`sealant_capture::FinalSeal`]) only when every writer stopped.
         let flushed = self.runner.flush_final_sealing(deadline, quiesce.is_none());
         self.last_snap_unix_ms
@@ -427,19 +693,15 @@ impl CaptureRuntime {
             (None, Some(incomplete)) => FinalOutcome::Incomplete(incomplete.reason()),
         };
         if let Some(incomplete) = &flushed.incomplete {
-            tracing::error!(reason = incomplete.reason(), %incomplete, "final capture flush incomplete");
+            tracing::error!(repository = %self.name, reason = incomplete.reason(), %incomplete, "final capture flush incomplete");
         }
         *self.final_outcome.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
-        // The flush's own answer: its snaps, taken after every writer stopped, read every
-        // class as it was — a class that polls included (before, a polled class made every
-        // final flush answer `changed`, and a daemon whose bulk class polled never exited 0).
-        self.report(Currency::AsSnapped)
     }
 
     /// [`Self::flush_final`] on a standby released with nothing to save: the loops, the watcher
     /// and the ship worker stop (nothing more is staged or shipped under the placeholder), its
     /// queue is dropped, and the outcome says so.
-    fn release_with_nothing_to_save(&self) -> CaptureStatusReport {
+    fn release_with_nothing_to_save(&self) {
         self.runner.stop();
         match self.runner.staging().discard_all() {
             Ok(dropped) => tracing::warn!(
@@ -453,7 +715,6 @@ impl CaptureRuntime {
             ),
         }
         *self.final_outcome.lock().unwrap_or_else(|e| e.into_inner()) = FinalOutcome::NothingToSave;
-        self.report(Currency::AsSnapped)
     }
 
     /// A final flush begins ([`Runtime::final_flush`], before it stops the writers):
@@ -462,6 +723,9 @@ impl CaptureRuntime {
     /// ([`CadenceRunner::sealed_and_current`]), when this one snaps nothing and the status stays
     /// `complete` throughout.
     pub fn begin_final(&self) {
+        for repository in self.repositories() {
+            repository.begin_final();
+        }
         // From here the executor is ending: what it ships while its writers are stopped, and
         // after, preserves work already admitted (`flush: final`; decision 35).
         self.runner.shipper().preserving().begin();
@@ -478,12 +742,20 @@ impl CaptureRuntime {
     /// `at`, whatever deadline its caller gave (a control plane's final flush without one
     /// included), and what is left stays staged.
     pub fn set_shutdown_cutoff(&self, at: Instant) {
+        // Kept first: a repository a re-plan is bringing in takes it from here.
+        *lock(&self.cutoff) = Some(at);
         self.runner.shipper().set_cutoff(at);
+        for repository in self.repositories() {
+            repository.set_shutdown_cutoff(at);
+        }
     }
 
     /// Record a final flush that could not finish for a reason outside the engine (its task
     /// failed).
     pub fn record_final_incomplete(&self, reason: &'static str) {
+        for repository in self.repositories() {
+            repository.record_final_incomplete(reason);
+        }
         *self.final_outcome.lock().unwrap_or_else(|e| e.into_inner()) =
             FinalOutcome::Incomplete(reason);
     }
@@ -495,173 +767,442 @@ impl CaptureRuntime {
     /// under the old identity are dropped, the fence lifted, the cadence resumes. Idempotent:
     /// a plan naming what the executor already has changes nothing. Blocking.
     ///
+    /// Then each repository the plan names (ADR-0016): one with an engine moves the same way, and
+    /// one without is brought in while everything else runs on — its head materialized into an
+    /// empty path, or the repository found there adopted. One the plan no longer names stops.
+    ///
     /// # Errors
-    /// Returns [`ControlError`] when the channel refuses the plan or the head cannot be
-    /// materialized; the identity is unchanged then.
+    /// Returns [`ControlError`] when the channel refuses the plan or the main root's head cannot
+    /// be materialized; the identity is unchanged then, and no repository was touched. A
+    /// repository that fails is said in its entry of the answer.
     pub fn replan(&self) -> Result<CaptureReplanned, ControlError> {
+        let _one = lock(&self.replanning);
+        let (mut replanned, plan, surveyed) = self.replan_main()?;
+        replanned.repositories = self.replan_repositories(&plan, surveyed);
+        replanned.unchanged &= replanned
+            .repositories
+            .iter()
+            .all(|r| r.outcome == CaptureRepositoryOutcome::Unchanged);
+        Ok(replanned)
+    }
+
+    /// The main root's part of a re-plan: the plan, asked for while no snap of it runs, what it
+    /// names beside the main root, and what was done here.
+    fn replan_main(
+        &self,
+    ) -> Result<(CaptureReplanned, PlanGetResponse, Vec<Surveyed>), ControlError> {
         let internal = |error: &dyn std::fmt::Display| ControlError::internal(error.to_string());
-        self.runner.with_engine_mut(|engine| {
+        let running: Vec<PathBuf> = self
+            .repositories()
+            .iter()
+            .map(|r| r.root().to_path_buf())
+            .collect();
+        let (answer, regained) = self.runner.with_engine_mut(|engine| {
             // Epoch 0: the plan of an executor that holds nothing yet; the registrar answers
             // the lease it holds for this executor, or claims the worktree for it.
             let plan = self
                 .registrar
                 .plan_get(&PlanGetRequest::booting(None))
                 .map_err(|e| internal(&format!("capture plan.get failed: {e}")))?;
-            // No writer admission without full fidelity (decision 16; review 2026-09-28, fifth
-            // pass, #5): a standby claimed onto a store that cannot hold what a capture holds
-            // is refused before it touches the disk, and no harness is started on it.
-            let mut assigned = engine.config().clone();
-            assigned.set_store_features(&plan.manifest_features);
-            // The repository the claimed session's writers get included: the head's, and the
-            // one on this disk (review 2026-09-28, tenth pass).
-            let head_git = plan.head.as_ref().map(|h| &h.manifest.sections.git);
-            if let Some(gap) = assigned.admission_gap(head_git, &self.layout.working_directory) {
-                tracing::error!(
-                    %gap,
-                    worktree = %plan.worktree_id,
-                    "capture re-plan refused: the store cannot hold what a capture holds"
-                );
-                return Err(ControlError::new(
-                    ControlErrorCode::PolicyDenied,
-                    format!(
-                        "capture re-plan refused: {gap}; no user code is admitted over this \
-                         store (nothing was materialized)"
-                    ),
-                )
-                .with_detail(serde_json::json!({
-                    "reason": "store-unfit",
-                    "unread": assigned.unread_features,
-                })));
-            }
-            let (worktree_id, epoch) = self.identity();
-            let same_identity = plan.worktree_id == worktree_id && plan.epoch == epoch;
-            let same_head = plan.head.as_ref().map(|h| h.capture_id.as_str())
-                == engine.previous().map(|p| p.capture_id.as_str());
-            let head_n = plan.head.as_ref().map(|h| h.n);
-            let head_capture_id = plan.head.as_ref().map(|h| h.capture_id.clone());
-            if same_identity && same_head {
-                return Ok(CaptureReplanned {
-                    worktree_id,
-                    epoch,
-                    head_n,
-                    head_capture_id,
-                    files_written: 0,
-                    bytes_written: 0,
-                    files_skipped: 0,
-                    bytes_skipped: 0,
-                    removed: 0,
-                    unchanged: true,
-                });
-            }
-            // The claim: from here this executor may hold the session's work, said on the disk
-            // before the disk is touched ([`crate::unclaimed`]). A standby released with nothing
-            // to save takes no claim.
-            self.unclaimed
-                .claim("capture re-plan")
-                .map_err(|reason| ControlError::new(ControlErrorCode::PolicyDenied, reason))?;
-            tracing::info!(
-                from_worktree = %worktree_id,
-                from_epoch = epoch,
-                worktree = %plan.worktree_id,
-                epoch = plan.epoch,
-                head = ?head_n,
-                "capture re-plan"
-            );
-            if let Some(minter) = &self.minter {
-                minter.reset(&plan.worktree_id, plan.epoch, plan.get_urls.clone());
-            }
-            let (previous, report) = match &plan.head {
-                Some(head) => {
-                    let targets = engine.materialize_targets();
-                    let mut manifest = Materializer::new(self.sink.as_ref(), targets)
-                        .fetch_manifest(&head.manifest_key, &head.capture_id)
-                        .map_err(|e| internal(&format!("capture head manifest: {e}")))?;
-                    // The plan's answer decides the bulk section restored here; another
-                    // platform's is carried on the chain, as at boot.
-                    let platform = engine.config().platform.clone();
-                    crate::boot::capture::continue_bulk(
-                        &mut manifest.manifest.sections,
-                        &head.manifest.sections.bulk,
-                        &platform,
-                    );
-                    let report = engine
-                        .materialize_delta(
-                            self.sink.as_ref(),
-                            &manifest.manifest,
-                            MaterializeClass::All,
-                        )
-                        .map_err(|e| internal(&format!("capture materialize failed: {e}")))?;
-                    tracing::info!(
-                        files = report.files,
-                        bytes = report.bytes,
-                        files_skipped = report.files_skipped,
-                        bytes_skipped = report.bytes_skipped,
-                        removed = report.removed,
-                        git_packs = report.git_packs,
-                        git_paths_changed = ?report.git_paths_changed,
-                        fsck = ?report.fsck,
-                        "capture head materialized over the disk"
-                    );
-                    // What a recovery boot on this disk binds to.
-                    sealant_capture::materialize::DiskState::record_capture(
-                        &engine.materialize_targets().index_dir,
-                        sealant_capture::materialize::MaterializedCapture {
-                            capture_id: head.capture_id.clone(),
-                            epoch: plan.epoch,
-                            executor: plan.executor.clone(),
-                        },
-                    )
-                    .map_err(|e| internal(&format!("capture materialize record: {e}")))?;
-                    (Some(manifest), report)
-                }
-                None => {
-                    tracing::warn!(
-                        "capture chain is empty after re-plan; continuing from capture 0"
-                    );
-                    (None, Default::default())
-                }
-            };
-            engine
-                .rebase(&plan.worktree_id, plan.epoch, previous)
-                .map_err(|e| internal(&format!("capture engine rebase: {e}")))?;
-            // The executor a completed final flush is sealed under, as this plan names it, and
-            // nothing else: a seal never carries over from the placeholder's plan to another
-            // launch (cross-repo decision 5). A plan that names none seals nothing.
-            engine.set_executor(plan.executor.clone());
-            *self.launch.lock().unwrap_or_else(|e| e.into_inner()) = plan.executor.clone();
-            // The registrar of the assigned worktree decides whether dir objects travel in
-            // dir packs from the next snap on, and whether it can hold what a capture holds
-            // (a final flush over a store that cannot is never complete).
-            engine.set_dir_format(DirFormat::for_registrar(plan.manifest_format));
-            engine.set_store_features(&plan.manifest_features);
-            // A standby executor boots under a placeholder worktree, so the sources of the
-            // session it is assigned arrive with this plan, not the boot's.
-            sources::apply(self.sink.as_ref(), &plan.sources, &self.layout)
-                .map_err(|e| internal(&format!("capture sources: {e}")))?;
-            // Likewise its remotes: the placeholder has none, and the repository here was built
-            // by this executor, never cloned. A base (a head that carries no `.git/config`) gets
-            // the ones it lacks; a head that carries one is a session's own configuration, and
-            // it is authoritative (review 2026-09-28, fourth pass, #8).
-            if !report.git_config {
-                remotes::apply(&self.layout.working_directory, &plan.remotes)
-                    .map_err(|e| internal(&format!("capture remotes: {e}")))?;
-            }
-            self.runner.shipper().reset_after_replan(head_n);
-            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) =
-                (plan.worktree_id.clone(), plan.epoch);
-            Ok(CaptureReplanned {
-                worktree_id: plan.worktree_id,
+            repositories::refuse_sources_inside(&plan).map_err(|e| internal(&e))?;
+            let surveyed =
+                repositories::survey(&plan, self.root(), &self.layout.workspace_root, &running);
+            let own = RootPlan {
+                worktree_id: &plan.worktree_id,
                 epoch: plan.epoch,
+                head: plan.head.as_ref(),
+                get_urls: &plan.get_urls,
+                remotes: &plan.remotes,
+                sources: &plan.sources,
+            };
+            let nested = repositories::names_nested(&surveyed, self.root());
+            let terms = PlanTerms::of(&plan);
+            let plain = self.admit(engine, &own, &terms, nested)?;
+            // Before anything is written: what is under a repository's root is its engine's.
+            let regained = engine.set_excluded(repositories::nested_roots(&surveyed, self.root()));
+            let replanned = self.move_onto(engine, &own, &terms, plain)?;
+            Ok::<_, ControlError>(((replanned, plan, surveyed), regained))
+        })?;
+        // What the main root captures changed with the roots under it: both classes are snapped.
+        if regained {
+            for class in [Class::Small, Class::Bulk] {
+                self.runner
+                    .signal(sealant_capture::ChangeSignal::Changed(class));
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Whether this root is a plain one under `plan`, once the plan may be moved onto at all.
+    ///
+    /// # Errors
+    /// The store cannot hold what a capture holds, or the plan is for a plain root and the disk
+    /// holds a repository.
+    fn admit(
+        &self,
+        engine: &CaptureEngine,
+        plan: &RootPlan<'_>,
+        terms: &PlanTerms,
+        nested: bool,
+    ) -> Result<bool, ControlError> {
+        // Only an identity this root does not have yet can change what kind of root it is.
+        let plain = if self.identity() == (plan.worktree_id.to_owned(), plan.epoch) {
+            engine.config().plain
+        } else {
+            plain_root(plan.head, nested || engine.config().plain)
+        };
+        if plain && !engine.config().plain && self.root().join(".git").exists() {
+            return Err(ControlError::new(
+                ControlErrorCode::PolicyDenied,
+                format!(
+                    "capture re-plan refused: the plan's main root holds the session's \
+                     repositories and is none itself, and {} is one (this executor booted \
+                     under a plan that named no repositories); nothing was materialized",
+                    self.root().display()
+                ),
+            )
+            .with_detail(serde_json::json!({ "reason": "root-is-a-repository" })));
+        }
+        // No writer admission without full fidelity (decision 16; review 2026-09-28, fifth
+        // pass, #5): a standby claimed onto a store that cannot hold what a capture holds
+        // is refused before it touches the disk, and no harness is started on it.
+        let mut assigned = engine.config().clone();
+        assigned.plain = plain;
+        assigned.set_store_features(&terms.manifest_features);
+        // The repository the claimed session's writers get included: the head's, and the
+        // one on this disk (review 2026-09-28, tenth pass).
+        let head_git = plan.head.map(|h| &h.manifest.sections.git);
+        if let Some(gap) = assigned.admission_gap(head_git, self.root()) {
+            tracing::error!(
+                %gap,
+                repository = %self.name,
+                worktree = %plan.worktree_id,
+                "capture re-plan refused: the store cannot hold what a capture holds"
+            );
+            return Err(ControlError::new(
+                ControlErrorCode::PolicyDenied,
+                format!(
+                    "capture re-plan refused: {gap}; no user code is admitted over this \
+                     store (nothing was materialized)"
+                ),
+            )
+            .with_detail(serde_json::json!({
+                "reason": "store-unfit",
+                "unread": assigned.unread_features,
+            })));
+        }
+        Ok(plain)
+    }
+
+    /// Move this root onto `plan`: nothing when it is there already, else its head materialized
+    /// over the disk and the engine continued from it under the plan's identity.
+    fn move_onto(
+        &self,
+        engine: &mut CaptureEngine,
+        plan: &RootPlan<'_>,
+        terms: &PlanTerms,
+        plain: bool,
+    ) -> Result<CaptureReplanned, ControlError> {
+        let internal = |error: &dyn std::fmt::Display| ControlError::internal(error.to_string());
+        let (worktree_id, epoch) = self.identity();
+        let same_identity = plan.worktree_id == worktree_id && plan.epoch == epoch;
+        let same_head = plan.head.map(|h| h.capture_id.as_str())
+            == engine.previous().map(|p| p.capture_id.as_str());
+        // Under an identity this executor holds, only it moves the chain: a head behind the newest
+        // capture staged here is this disk's own past, with captures still to ship after it (a
+        // re-plan for a repository added while the session runs). Materialized over the disk it
+        // would take the session's work back.
+        let behind = engine
+            .previous()
+            .is_some_and(|newest| plan.head.is_none_or(|head| head.n < newest.manifest.n));
+        let head_n = plan.head.map(|h| h.n);
+        let head_capture_id = plan.head.map(|h| h.capture_id.clone());
+        if same_identity && (same_head || behind) {
+            return Ok(CaptureReplanned {
+                worktree_id,
+                epoch,
                 head_n,
                 head_capture_id,
-                files_written: report.files,
-                bytes_written: report.bytes,
-                files_skipped: report.files_skipped,
-                bytes_skipped: report.bytes_skipped,
-                removed: report.removed,
-                unchanged: false,
-            })
+                files_written: 0,
+                bytes_written: 0,
+                files_skipped: 0,
+                bytes_skipped: 0,
+                removed: 0,
+                unchanged: true,
+                repositories: Vec::new(),
+            });
+        }
+        engine.set_plain(plain);
+        // The claim: from here this executor may hold the session's work, said on the disk
+        // before the disk is touched ([`crate::unclaimed`]). A standby released with nothing
+        // to save takes no claim.
+        self.unclaimed
+            .claim("capture re-plan")
+            .map_err(|reason| ControlError::new(ControlErrorCode::PolicyDenied, reason))?;
+        tracing::info!(
+            repository = %self.name,
+            from_worktree = %worktree_id,
+            from_epoch = epoch,
+            worktree = %plan.worktree_id,
+            epoch = plan.epoch,
+            head = ?head_n,
+            "capture re-plan"
+        );
+        if let Some(minter) = &self.minter {
+            minter.reset(plan.worktree_id, plan.epoch, plan.get_urls.clone());
+        }
+        let (previous, report) = match plan.head {
+            Some(head) => {
+                let targets = engine.materialize_targets();
+                let mut manifest = Materializer::new(self.sink.as_ref(), targets)
+                    .fetch_manifest(&head.manifest_key, &head.capture_id)
+                    .map_err(|e| internal(&format!("capture head manifest: {e}")))?;
+                // The plan's answer decides the bulk section restored here; another
+                // platform's is carried on the chain, as at boot.
+                let platform = engine.config().platform.clone();
+                crate::boot::capture::continue_bulk(
+                    &mut manifest.manifest.sections,
+                    &head.manifest.sections.bulk,
+                    &platform,
+                );
+                let report = engine
+                    .materialize_delta(
+                        self.sink.as_ref(),
+                        &manifest.manifest,
+                        MaterializeClass::All,
+                    )
+                    .map_err(|e| internal(&format!("capture materialize failed: {e}")))?;
+                tracing::info!(
+                    files = report.files,
+                    bytes = report.bytes,
+                    files_skipped = report.files_skipped,
+                    bytes_skipped = report.bytes_skipped,
+                    removed = report.removed,
+                    git_packs = report.git_packs,
+                    git_paths_changed = ?report.git_paths_changed,
+                    fsck = ?report.fsck,
+                    "capture head materialized over the disk"
+                );
+                // What a recovery boot on this disk binds to.
+                sealant_capture::materialize::DiskState::record_capture(
+                    &engine.materialize_targets().index_dir,
+                    sealant_capture::materialize::MaterializedCapture {
+                        capture_id: head.capture_id.clone(),
+                        epoch: plan.epoch,
+                        executor: terms.executor.clone(),
+                    },
+                )
+                .map_err(|e| internal(&format!("capture materialize record: {e}")))?;
+                (Some(manifest), report)
+            }
+            None => {
+                tracing::warn!("capture chain is empty after re-plan; continuing from capture 0");
+                (None, Default::default())
+            }
+        };
+        engine
+            .rebase(plan.worktree_id, plan.epoch, previous)
+            .map_err(|e| internal(&format!("capture engine rebase: {e}")))?;
+        // The executor a completed final flush is sealed under, as this plan names it, and
+        // nothing else: a seal never carries over from the placeholder's plan to another
+        // launch (cross-repo decision 5). A plan that names none seals nothing.
+        engine.set_executor(terms.executor.clone());
+        *self.launch.lock().unwrap_or_else(|e| e.into_inner()) = terms.executor.clone();
+        // The registrar of the assigned worktree decides whether dir objects travel in
+        // dir packs from the next snap on, and whether it can hold what a capture holds
+        // (a final flush over a store that cannot is never complete).
+        engine.set_dir_format(DirFormat::for_registrar(terms.manifest_format));
+        engine.set_store_features(&terms.manifest_features);
+        // A standby executor boots under a placeholder worktree, so the sources of the
+        // session it is assigned arrive with this plan, not the boot's.
+        sources::apply(self.sink.as_ref(), plan.sources, &self.layout)
+            .map_err(|e| internal(&format!("capture sources: {e}")))?;
+        // Likewise its remotes: the placeholder has none, and the repository here was built
+        // by this executor, never cloned. A base (a head that carries no `.git/config`) gets
+        // the ones it lacks; a head that carries one is a session's own configuration, and
+        // it is authoritative (review 2026-09-28, fourth pass, #8).
+        if !report.git_config && !plain {
+            remotes::apply(&self.layout.working_directory, plan.remotes)
+                .map_err(|e| internal(&format!("capture remotes: {e}")))?;
+        }
+        self.runner.shipper().reset_after_replan(head_n);
+        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) =
+            (plan.worktree_id.to_owned(), plan.epoch);
+        Ok(CaptureReplanned {
+            worktree_id: plan.worktree_id.to_owned(),
+            epoch: plan.epoch,
+            head_n,
+            head_capture_id,
+            files_written: report.files,
+            bytes_written: report.bytes,
+            files_skipped: report.files_skipped,
+            bytes_skipped: report.bytes_skipped,
+            removed: report.removed,
+            unchanged: false,
+            repositories: Vec::new(),
         })
+    }
+
+    /// The repositories' part of a re-plan ([`Self::replan`]).
+    fn replan_repositories(
+        &self,
+        plan: &PlanGetResponse,
+        surveyed: Vec<Surveyed>,
+    ) -> Vec<CaptureRepositoryReplanned> {
+        let terms = PlanTerms::of(plan);
+        // The ones the plan no longer names: the engine stops, the directory stays (and is the
+        // main root's again when it lies under it).
+        let (kept, gone): (Vec<_>, Vec<_>) = self.repositories().into_iter().partition(|r| {
+            surveyed
+                .iter()
+                .any(|(named, _)| Path::new(&named.path) == r.root())
+        });
+        *lock(&self.repositories) = kept.clone();
+        lock(&self.unavailable).clear();
+        let mut answers: Vec<CaptureRepositoryReplanned> = gone
+            .into_iter()
+            .map(|repository| {
+                repository.stop();
+                let (worktree_id, epoch) = repository.identity();
+                CaptureRepositoryReplanned {
+                    name: repository.name.clone(),
+                    path: repository.root().display().to_string(),
+                    worktree_id,
+                    epoch,
+                    outcome: CaptureRepositoryOutcome::Stopped,
+                    head_n: None,
+                    head_capture_id: None,
+                    error_code: None,
+                    error: None,
+                }
+            })
+            .collect();
+        for (named, looked) in surveyed {
+            let mut answer = CaptureRepositoryReplanned {
+                name: named.name.clone(),
+                path: named.path.clone(),
+                worktree_id: named.worktree_id.clone(),
+                epoch: named.epoch,
+                outcome: CaptureRepositoryOutcome::Failed,
+                head_n: named.head.as_ref().map(|h| h.n),
+                head_capture_id: named.head.as_ref().map(|h| h.capture_id.clone()),
+                error_code: None,
+                error: None,
+            };
+            let running = kept.iter().find(|r| r.root() == Path::new(&named.path));
+            let done = match (running, looked) {
+                (_, Err(error)) => Err((error.code(), error.to_string())),
+                (Some(repository), Ok(_)) => repository.replan_running(&named, &terms),
+                (None, Ok(found)) => self.bring_in(&named, found, &terms, &mut answer),
+            };
+            match done {
+                Ok(outcome) => answer.outcome = outcome,
+                Err((code, error)) => {
+                    tracing::error!(repository = %named.name, code, %error, "capture re-plan: the repository failed");
+                    if code == "not_a_repository" {
+                        lock(&self.unavailable).push(UnavailableRoot::of(&named, false));
+                    }
+                    answer.error_code = Some(code.to_owned());
+                    answer.error = Some(error);
+                }
+            }
+            answers.push(answer);
+        }
+        answers
+    }
+
+    /// A re-plan of a repository this engine captures already.
+    fn replan_running(
+        &self,
+        named: &PlanRepository,
+        terms: &PlanTerms,
+    ) -> Result<CaptureRepositoryOutcome, (&'static str, String)> {
+        let own = RootPlan {
+            worktree_id: &named.worktree_id,
+            epoch: named.epoch,
+            head: named.head.as_ref(),
+            get_urls: &named.get_urls,
+            remotes: &named.remotes,
+            sources: &[],
+        };
+        self.runner
+            .with_engine_mut(|engine| {
+                self.admit(engine, &own, terms, false)?;
+                self.move_onto(engine, &own, terms, false)
+            })
+            .map(|moved| {
+                if moved.unchanged {
+                    CaptureRepositoryOutcome::Unchanged
+                } else {
+                    CaptureRepositoryOutcome::Materialised
+                }
+            })
+            .map_err(|error| {
+                let code = if error.code == ControlErrorCode::PolicyDenied {
+                    "store_unfit"
+                } else {
+                    "restore_failed"
+                };
+                (code, error.message)
+            })
+    }
+
+    /// Bring in a repository the plan names that no engine captures yet, beside the running
+    /// session.
+    fn bring_in(
+        &self,
+        named: &PlanRepository,
+        found: OnDisk,
+        terms: &PlanTerms,
+        answer: &mut CaptureRepositoryReplanned,
+    ) -> Result<CaptureRepositoryOutcome, (&'static str, String)> {
+        let failed = |error: RepositoryError| (error.code(), error.to_string());
+        // From here this executor may hold the session's work ([`crate::unclaimed`]).
+        self.unclaimed
+            .claim("a repository of the session")
+            .map_err(|reason| failed(RepositoryError::Restore(reason)))?;
+        let opener = self.opener.as_ref().ok_or_else(|| {
+            failed(RepositoryError::Restore(
+                "this executor's boot kept no way to open a repository".to_owned(),
+            ))
+        })?;
+        let boot = opener.open(named, found, terms).map_err(failed)?;
+        let resumed = boot.resumed;
+        let repository = Self::assemble(boot, &self.census);
+        lock(&self.repositories).push(Arc::clone(&repository));
+        // After it is in the list: a cutoff set meanwhile reached it there, or is read here.
+        if let Some(at) = *lock(&self.cutoff) {
+            repository.set_shutdown_cutoff(at);
+        }
+        if let Some(runtime) = lock(&self.runtime).upgrade() {
+            repository.start_with(runtime, None);
+        }
+        if repository.adopted {
+            // The store holds the repository from the moment the session does.
+            let staged = repository
+                .snap_root(CaptureKind::Checkpoint)
+                .map_err(|error| ("snapshot_failed", error.message))?;
+            answer.head_n = Some(staged.n);
+            answer.head_capture_id = Some(staged.capture_id);
+            return Ok(CaptureRepositoryOutcome::Adopted);
+        }
+        Ok(if resumed {
+            CaptureRepositoryOutcome::Resumed
+        } else {
+            CaptureRepositoryOutcome::Materialised
+        })
+    }
+
+    /// The plan no longer names this repository: nothing of it is snapped, shipped or kept
+    /// leased any more. What was staged stays on the disk.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.runner.stop();
+        tracing::warn!(
+            repository = %self.name,
+            pending = self.runner.staging().pending().map_or(0, |p| p.len()),
+            "the plan no longer names this repository: its engine stopped, the directory is left"
+        );
     }
 
     /// Current state.
@@ -681,14 +1222,78 @@ impl CaptureRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            CaptureStatusReport {
+            let own = CaptureStatusReport {
                 launch,
                 boot_id: Some(at.boot_id),
                 boot_generation: Some(at.boot_generation),
                 observation: Some(at.observation),
                 ..self.observed(currency)
-            }
+            };
+            self.with_repositories(own, currency)
         })
+    }
+
+    /// The main root's report `own` with the session's repositories: each root's own beside it,
+    /// what is left summed, and complete only when every root is.
+    fn with_repositories(
+        &self,
+        own: CaptureStatusReport,
+        currency: Currency,
+    ) -> CaptureStatusReport {
+        let repositories = self.repositories();
+        let unavailable = lock(&self.unavailable).clone();
+        if repositories.is_empty() && unavailable.is_empty() {
+            return own;
+        }
+        let mut roots = vec![CaptureRootStatus {
+            name: self.name.clone(),
+            path: self.root().display().to_string(),
+            status: own.clone(),
+        }];
+        roots.extend(repositories.iter().map(|repository| CaptureRootStatus {
+            name: repository.name.clone(),
+            path: repository.root().display().to_string(),
+            status: repository.report(currency),
+        }));
+        let mut total = own;
+        for root in &roots[1..] {
+            let status = &root.status;
+            total.pending += status.pending;
+            total.pending_bulk += status.pending_bulk;
+            total.pending_bytes += status.pending_bytes;
+            total.staged_bytes += status.staged_bytes;
+            total.bulk_building |= status.bulk_building;
+            total.repairing |= status.repairing;
+            for class in &status.refused {
+                if !total.refused.contains(class) {
+                    total.refused.push(*class);
+                }
+            }
+            if total.complete && !status.complete {
+                total.complete = false;
+                total
+                    .incomplete_reason
+                    .clone_from(&status.incomplete_reason);
+            }
+        }
+        for root in unavailable {
+            let reason = if root.holds_work {
+                "unavailable"
+            } else {
+                "not_a_repository"
+            };
+            if root.holds_work && total.complete {
+                total.complete = false;
+                total.incomplete_reason = Some(reason.to_owned());
+            }
+            roots.push(CaptureRootStatus {
+                name: root.name,
+                path: root.path.display().to_string(),
+                status: without_engine(root.worktree_id, root.epoch, reason),
+            });
+        }
+        total.roots = roots;
+        total
     }
 
     /// [`Self::report`]'s content. Takes no position and waits for no engine.
@@ -825,6 +1430,7 @@ impl CaptureRuntime {
             observation: None,
             overdue: overdue(),
             owner_map: self.owner_map,
+            roots: Vec::new(),
         }
     }
 
@@ -852,6 +1458,9 @@ impl CaptureRuntime {
         }
     }
 }
+
+#[cfg(test)]
+mod repository_tests;
 
 #[cfg(test)]
 mod tests {
@@ -939,6 +1548,7 @@ mod tests {
                     staging_dir: root.join(".sealantd/capture"),
                 },
                 resumed: false,
+                session: Default::default(),
             },
             registrar,
         )

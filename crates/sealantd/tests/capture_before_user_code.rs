@@ -76,6 +76,7 @@ fn a_failing_setup_step_is_captured_and_final_flushed() {
             staging_dir: ws.join(".sealantd/capture"),
         },
         resumed: false,
+        session: Default::default(),
     };
 
     let path = std::env::var("PATH").unwrap_or_default();
